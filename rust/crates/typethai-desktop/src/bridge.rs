@@ -19,7 +19,12 @@ pub enum UiMsg {
     /// Tab cycle: option `.0` of `.1` is in the text for now (its keycap reads `1/3`); None: it is not.
     Cycle(Option<(usize, usize)>),
     /// `layout`: what the bubble asks for; `layout` falls back to rows when a strip does not fit.
-    Show { items: Vec<Opt>, layout: BubbleLayout, anchor: Anchor },
+    Show {
+        items: Vec<Opt>, layout: BubbleLayout, anchor: Anchor,
+        /// Each Mac offer has its own acknowledgement. A stale frame can only acknowledge its own rows.
+        #[cfg(target_os = "macos")]
+        ready: std::sync::Arc<AtomicBool>,
+    },
     /// The caret moved while the bubble is shown: re-place it (same size; skipped if the rect doesn't change).
     Move(Anchor),
     Hide,
@@ -49,7 +54,7 @@ impl UiMsg {
     /// holding Tab over one opens the same rail the suggestions use (their labels are cut to fit a rail button,
     /// `Engine::rewrite_label`). `layout` still stacks a strip whose labels or width do not fit.
     pub fn show(items: Vec<BubbleItem>, pref: BubbleLayout, anchor: Anchor) -> UiMsg {
-        UiMsg::Show { items: items.iter().map(|i| Opt { reason: i.reason(), label: i.label.clone(), rated: i.rated_word().is_some() }).collect(), layout: pref, anchor }
+        UiMsg::Show { items: items.iter().map(|i| Opt { reason: i.reason(), label: i.label.clone(), rated: i.rated_word().is_some() }).collect(), layout: pref, anchor, #[cfg(target_os = "macos")] ready: Default::default() }
     }
 }
 
