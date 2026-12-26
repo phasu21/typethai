@@ -7441,13 +7441,15 @@ dependencies = [
 
 [[package]]
 name = "typethai-desktop"
-version = "0.5.30"
+version = "0.5.31"
 dependencies = [
+ "async-channel",
  "block2 0.6.2",
  "core-foundation 0.10.1",
  "core-graphics 0.25.0",
  "ed25519-dalek",
  "embed-resource",
+ "futures-lite",
  "gpui-kit",
  "keyring",
  "objc2 0.6.5",

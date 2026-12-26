@@ -716,6 +716,41 @@ impl Engine {
     }
     pub fn bubble_visible(&self) -> bool { !self.bubble.is_empty() }
     pub fn selected(&self) -> usize { self.sel.idx }
+    /// Called after the platform's focus checks. Tab-down only arms the
+    /// current offer. Its frame may arrive up to the release or rolled key.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn on_mac_key(&mut self, key: Key, presented: bool) -> Outcome {
+        if !presented && self.bubble_visible() {
+            match key {
+                Key::Tab | Key::Esc | Key::Hotkey(Hotkey::Dismiss) => {}
+                Key::TabUp if self.tab != TabChord::Armed => {}
+                Key::Char('r' | 'R') if self.rewrite_chord() => {}
+                _ if self.tab == TabChord::Armed && (key == Key::TabUp || self.rolls_tab(&key)) => {
+                    // The physical down was swallowed. Forget unseen rows and
+                    // use the ordinary Tab path, including Tab before a rolled
+                    // character. Never queue an edit for a later frame.
+                    let mut actions = self.reset();
+                    self.tab = TabChord::Held;
+                    let mut out = self.on_key(key);
+                    actions.append(&mut out.actions);
+                    out.actions = actions;
+                    return out
+                }
+                _ if self.is_bubble_key(&key) || matches!(key, Key::Hotkey(Hotkey::Accept(_) | Hotkey::Rate(..))) => {
+                    return Outcome { swallow: false, actions: self.reset() }
+                }
+                _ => {}
+            }
+        }
+        self.on_key(key)
+    }
+
+    /// A letter rolled over Tab can commit an edit just like Tab-up.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn rolls_tab(&self, key: &Key) -> bool {
+        self.tab_down() && matches!(key, Key::Char(_) | Key::Boundary(_))
+    }
+
     /// Keys the platform must route to the engine even when it would otherwise bypass it (Thai layout active, secure
     /// field check): the bubble controls while the bubble is up, the keys of a held Tab, and Space when it applies a live
     /// row (a layout change clears the buffer first, so a stale row never pulls Space in).
@@ -898,6 +933,10 @@ impl Engine {
     /// the display sort and before `self.bubble` and the rank offer, so `Pick.i`, the digits, Tab and clicks address
     /// the shown vector.
     fn show_candidates(&mut self, mut items: Vec<Candidate>, acts: &mut Vec<Action>) {
+        // A held Tab can only commit the offer it started on. An async
+        // replacement or dismissal consumes the chord, including its release.
+        #[cfg(target_os = "macos")]
+        if self.tab == TabChord::Armed { self.tab = TabChord::Spent; }
         self.fixing = false;
         // new rows end a Tab cycle with the typed text back (its own paths end it first: this is a safety net)
         self.cycle_restore(acts);
@@ -1040,6 +1079,9 @@ impl Engine {
         };
         Outcome { swallow: true, actions: acts }
     }
+    fn rewrite_chord(&self) -> bool {
+        self.tab_down() && self.tab_at.is_some_and(|t| t.elapsed() >= TAB_CHORD_MIN)
+    }
     /// The keys of a held Tab (see `TabChord`); None for keys handled as usual.
     fn tab_chord(&mut self, k: &Key) -> Option<Outcome> {
         let swallowed = Outcome { swallow: true, actions: vec![] };
@@ -1048,7 +1090,7 @@ impl Engine {
             (TabChord::Up, Key::Tab) => { self.tab = TabChord::Held; self.tab_at = Some(Instant::now()); swallowed }
             (TabChord::Up, _) => return None,
             (_, Key::Tab) => swallowed,
-            (TabChord::Armed | TabChord::Held, Key::Char('r' | 'R')) if self.tab_at.is_some_and(|t| t.elapsed() >= TAB_CHORD_MIN) => {
+            (TabChord::Armed | TabChord::Held, Key::Char('r' | 'R')) if self.rewrite_chord() => {
                 // still Spent afterwards (starting a rewrite lets Tab go): repeats and the release type nothing
                 self.tab = TabChord::Spent; let mut o = self.on_key_inner(Key::Hotkey(Hotkey::Rewrite)); self.tab = TabChord::Spent; o.swallow = true; o
             }
@@ -1451,6 +1493,14 @@ impl Engine {
     /// Esc / Dismiss: hide the bubble, with no change to the text; nothing comes back up until the next key, and
     /// completions stay away until the word ends.
     fn dismiss(&mut self, acts: &mut Vec<Action>) { self.comp_muted = !self.word.is_empty(); self.show(vec![], acts); self.hushed = true }
+    /// The Mac run loop can wake at the pause itself, between periodic ticks.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn pause_deadline(&self) -> Option<Instant> {
+        if self.opts.complete != CompleteMode::Pause || self.tab_down() || self.cycle.is_some()
+            || self.comp_muted || self.hushed || self.paused || self.off { return None }
+        Some(self.last_key? + self.opts.complete_idle)
+    }
+
     /// Pause mode: the first timer tick at least `complete_idle` after a key in a word offers its completions.
     /// A Tab held `Options::tab_hold` on its own opens the ⌃⌥R rows; held past a tap (`TAB_CHORD_MIN`), its indicator shows.
     pub fn on_idle(&mut self, now: Instant) -> Vec<Action> { let mut a = self.on_idle_inner(now); self.space_hint(&mut a); a }
@@ -1459,6 +1509,19 @@ impl Engine {
         if self.paused || self.off { return acts }
         // a Tab cycle keeps the rows it started with: nothing may replace them under it (nor open the ⌃⌥R rows)
         if self.cycle.is_some() { return acts }
+        if let Some(t) = self.tab_at.filter(|_| self.tab_down()) {
+            let held = now.saturating_duration_since(t);
+            if held >= self.opts.tab_hold {
+                // starting it lets Tab go: keep it Spent so the repeats and the release type nothing
+                let mut a: Vec<Action> = self.hold_off().into_iter().collect();
+                // Spent first, as for Tab+R: a hotkey while Tab is Held would count as its release and type the Tab
+                self.tab = TabChord::Spent; let o = self.on_key_inner(Key::Hotkey(Hotkey::Rewrite)); self.tab = TabChord::Spent; a.extend(o.actions); return a
+            }
+            if held >= TAB_CHORD_MIN && !self.hold_up { self.hold_up = true; acts.push(Action::Hold(Some(Hold { from: t + TAB_CHORD_MIN, full: t + self.opts.tab_hold }))) }
+            // Tab belongs to the rows seen on key-down. A pause, spell
+            // check or prediction must not replace them before release or a rolled key.
+            return acts
+        }
         // the model's answer lands a tick or two after the state that asked for it: the rows that state shows take it
         // in, without the pause's spell checker call
         let answered = self.poll_prediction() | std::mem::take(&mut self.pred_unshown);
@@ -1471,16 +1534,6 @@ impl Engine {
         }
         // typing stopped while focus sits in a text field: the input-language preview comes back
         if self.focus && self.opts.badge_idle.is_some_and(|idle| self.typed_at.is_some_and(|t| now.saturating_duration_since(t) >= idle)) { acts.extend(self.badge_show()); }
-        if let Some(t) = self.tab_at.filter(|_| self.tab_down()) {
-            let held = now.saturating_duration_since(t);
-            if held >= self.opts.tab_hold {
-                // starting it lets Tab go: keep it Spent so the repeats and the release type nothing
-                let mut a: Vec<Action> = self.hold_off().into_iter().collect();
-                // Spent first, as for Tab+R: a hotkey while Tab is Held would count as its release and type the Tab
-                self.tab = TabChord::Spent; let o = self.on_key_inner(Key::Hotkey(Hotkey::Rewrite)); self.tab = TabChord::Spent; a.extend(o.actions); return a
-            }
-            if held >= TAB_CHORD_MIN && !self.hold_up { self.hold_up = true; acts.push(Action::Hold(Some(Hold { from: t + TAB_CHORD_MIN, full: t + self.opts.tab_hold }))) }
-        }
         // the model answers from its own thread, so the word it adds to the next-word rows can arrive after the pause
         // tick that offered the pairs: take it on a later tick, once (the row it shows keeps this quiet afterwards)
         if self.last_key.is_none() && self.word.is_empty() && self.next_word_room()
@@ -5899,6 +5952,146 @@ mod tests {
     fn switches(o: &Outcome) -> Vec<InputLang> { o.actions.iter().filter_map(|a| if let Action::SwitchInput(l) = a { Some(*l) } else { None }).collect() }
     fn cycle_shown(o: &Outcome) -> Option<Option<(usize, usize)>> { o.actions.iter().rev().find_map(|a| if let Action::Cycle(c) = a { Some(*c) } else { None }) }
     fn edits(o: &Outcome) -> usize { o.actions.iter().filter(|a| matches!(a, Action::Replace { .. })).count() }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn early_tab_uses_the_frame_at_commit() {
+        // A 50 ms pause and an 8 ms positioning delay. Sweep the frame
+        // relative to a 12 ms tap, including a rolled letter before release.
+        let mut counts = [[0; 4]; 3];
+        for (i, down) in [65, 90, 120].into_iter().enumerate() {
+            for drawn in [60, 72, 78, 84, 93, 150] {
+                for mode in [TabKey::Cycle, TabKey::Accept] {
+                    for rolled in [false, true] {
+                        for thai in [false, true] {
+                            let mut e = bare_engine(&[], &[]);
+                            completers(&mut e, CompleteMode::Pause);
+                            e.opts.tab_key = mode;
+                            e.opts.live = false;
+                            e.set_thai_active(thai);
+                            let mut log = vec![];
+                            let (prefix, completed, suffix) = if thai { ("ภาษ", "ภาษา", "ห") } else { ("hel", "help", "s") };
+                            press_str(&mut e, &mut log, &if thai { keys(prefix) } else { prefix.into() });
+                            e.on_idle(e.pause_deadline().unwrap());
+                            assert_eq!(labels(&e)[0], completed);
+                            let letter = Key::Char('s');
+                            let commit = down + if rolled { 9 } else { 12 };
+                            let mut route = |key, at, typed| {
+                                let o = e.on_mac_key(key, at >= drawn);
+                                log.push((typed, o));
+                            };
+                            route(Key::Tab, down, Some('\t'));
+                            if rolled { route(letter.clone(), commit, suffix.chars().next()); }
+                            route(Key::TabUp, down + 12, None);
+                            if !rolled { route(letter, down + 15, suffix.chars().next()); }
+                            let actual = screen(&log);
+                            let want = if drawn <= commit { format!("{completed}{suffix}") } else { format!("{prefix}\t{suffix}") };
+                            counts[i][match (drawn <= commit, actual == want) {
+                                (true, true) => 0, (true, false) => 1,
+                                (false, true) => 2, (false, false) => 3,
+                            }] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // [accepted, missed, literal, wrong fallback] for each down time.
+        assert_eq!(counts, [[16, 0, 32, 0], [40, 0, 8, 0], [40, 0, 8, 0]]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn early_tab_cannot_cross_a_replacement_or_dismissal() {
+        let mut e = bare_engine(&[], &[]);
+        completers(&mut e, CompleteMode::Pause);
+        for dismiss in [true, false] {
+            e.reset();
+            typ(&mut e, "hel");
+            idle(&mut e, 60);
+            assert_eq!(e.on_mac_key(Key::Tab, false), SWALLOWED);
+            if dismiss {
+                e.on_mac_key(Key::Esc, false);
+            } else {
+                e.show(vec![complete("hel", "hello")], &mut vec![]);
+            }
+            assert_eq!(e.on_mac_key(Key::TabUp, true), SWALLOWED);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn early_tab_preserves_repeats_hold_and_chords() {
+        let mut e = bare_engine(&[], &[]);
+        tab_cycle(&mut e);
+        e.opts.live = false;
+        assert_eq!(e.on_mac_key(Key::Tab, false), SWALLOWED);
+        assert!(types_only_a_tab(&e.on_mac_key(Key::TabUp, false)));
+        assert!(!e.on_mac_key(Key::TabUp, true).swallow);
+        e.reset();
+        typ(&mut e, "hel");
+        for _ in 0..3 { assert_eq!(e.on_mac_key(Key::Tab, false), SWALLOWED); }
+        assert_eq!(replaced(&[e.on_mac_key(Key::TabUp, true)]), ["p"]);
+        assert_eq!(e.on_mac_key(Key::Tab, true), SWALLOWED);
+        assert_eq!(replaced(&[e.on_mac_key(Key::TabUp, true)]), ["lo"]);
+        e.reset();
+        typ(&mut e, "hel");
+        e.on_mac_key(Key::Tab, false);
+        assert_eq!(replaced(&[e.on_mac_key(Key::Char('2'), true)]), ["lo"]);
+        assert_eq!(e.on_mac_key(Key::TabUp, false), SWALLOWED);
+        for chord in [false, true] {
+            e.reset();
+            typ(&mut e, "hel");
+            e.on_mac_key(Key::Tab, false);
+            let a = if chord {
+                e.tab_at = Some(Instant::now() - TAB_CHORD_MIN);
+                e.on_mac_key(Key::Char('r'), false).actions
+            } else { tick_after(&mut e, TAB_HOLD) };
+            assert!(a.iter().any(|a| matches!(a, Action::Rewrite(Job::Capture(..)))));
+            assert_eq!(e.on_mac_key(Key::TabUp, false), SWALLOWED);
+        }
+    }
+
+    #[test]
+    fn rail_tab_keeps_the_offer_from_key_down_through_a_pause() {
+        for mode in [TabKey::Cycle, TabKey::Accept] {
+            for rolled in [false, true] {
+                let mut e = bare_engine(&[], &[]);
+                completers(&mut e, CompleteMode::Pause);
+                e.opts.tab_key = mode;
+                e.speller = Some(Box::new(CompletingSpeller));
+                let mut log = vec![];
+                press_str(&mut e, &mut log, "he");
+                idle(&mut e, 60);
+                press(&mut e, &mut log, Key::Char('l'));
+                assert_eq!(labels(&e)[0], "help");
+                press(&mut e, &mut log, Key::Tab);
+                // The spell checker would promote helium on this pause.
+                idle(&mut e, 60);
+                if rolled { press(&mut e, &mut log, Key::Char('s')); }
+                press(&mut e, &mut log, Key::TabUp);
+                if !rolled { press(&mut e, &mut log, Key::Char('s')); }
+                assert_eq!(screen(&log), "helps", "{mode:?}, rolled={rolled}");
+            }
+        }
+    }
+
+    #[test]
+    fn rail_tab_does_not_apply_a_prediction_that_arrived_after_key_down() {
+        let mut e = bare_engine(&[], &[]);
+        completers(&mut e, CompleteMode::Pause);
+        predictor(&mut e, "held", &["helium"]);
+        e.predict.as_ref().unwrap().learn("helium".into());
+        learned(&mut e);
+        let mut log = vec![];
+        press_str(&mut e, &mut log, "hel");
+        idle(&mut e, 60);
+        assert_eq!(labels(&e)[0], "help");
+        press(&mut e, &mut log, Key::Tab);
+        learned(&mut e);
+        e.on_idle(Instant::now() + Duration::from_millis(30));
+        press(&mut e, &mut log, Key::TabUp);
+        assert_eq!(screen(&log), "help");
+    }
 
     #[test] fn tab_cycle_puts_each_option_in_the_text_and_wraps_through_the_typed_word() {
         let Some(mut e) = engine() else { return };

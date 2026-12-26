@@ -5,7 +5,7 @@
 use crate::{app::{hotkey_for, App}, backspace::DeleteUnit, bridge::{self, UiMsg}, engine::{Action, Arrow, Boundary, Hotkey, InputLang, Key}, inputsrc::{fits, pick, Source}, keys::mac_keycode_to_us, placement::{Anchor, Rect}, rewrite};
 use core_foundation::base::CFRange;
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use super::field::{self, Field};
 use super::follow;
 use std::sync::atomic::Ordering;
@@ -70,6 +70,7 @@ const kAXValueCGRectType: u32 = 3;
 const kAXValueCFRangeType: u32 = 4;
 
 struct State { app: App, worker: rewrite::Worker, last_pid: i64, tap_port: *const c_void, follow: follow::Follow, bubble: bubble::Bubble,
+    pause: Option<CFRunLoopTimer>,
     keys: focus::Keys, preview: Option<preview::Pending>,
     gate: field::Gate, ax: std::sync::mpsc::SyncSender<AxJob>, field_rx: Option<Receiver<Field>>,
     /// The bubble's focus watch (`field::Watch`) and its look in flight.
@@ -335,7 +336,12 @@ static LAST_CLICK: std::sync::Mutex<Option<(f64, f64)>> = std::sync::Mutex::new(
 fn mouse_location() -> Option<(f64, f64)> {
     let s = CGEventSource::new(CGEventSourceStateID::CombinedSessionState).ok()?; let e = CGEvent::new(s).ok()?; let p = e.location(); Some((p.x, p.y))
 }
-fn send(m: UiMsg) { TX.with(|t| if let Some(t) = t.borrow().as_ref() { let _ = t.send(m); }) }
+fn send(m: UiMsg) {
+    TX.with(|t| if let Some(t) = t.borrow().as_ref() {
+        let wake = matches!(m, UiMsg::Show { .. } | UiMsg::Hide);
+        if t.send(m).is_ok() && wake { crate::ui::wake_rail(); }
+    })
+}
 /// Schedule the caret re-reads. The event tap runs before the focused app lays out the new glyph, so the first AX
 /// rect is still the previous caret; later samples land on it.
 fn arm_caret_follow(st: &mut State) { st.follow.arm(std::time::Instant::now()) }
@@ -449,7 +455,7 @@ fn on_event(ty: CGEventType, e: &CGEvent) -> CallbackResult {
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => { tap_disabled(st, matches!(ty, CGEventType::TapDisabledByTimeout)); false }
         CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::OtherMouseDown => {
             let p = e.location();
-            match bridge::geom().and_then(|g| g.hit(p.x, p.y, e.get_flags().bits() & 0x20000 != 0)) {
+            match bridge::geom().filter(|_| st.bubble.presented()).and_then(|g| g.hit(p.x, p.y, e.get_flags().bits() & 0x20000 != 0)) {
                 // on the bubble: swallow so the click never reaches (or focuses) it; a left click on an option applies it,
                 // on a thumb rates it, on the download chip it is what the tray's update item does right now
                 Some(hit) => {
@@ -486,7 +492,10 @@ fn on_event(ty: CGEventType, e: &CGEvent) -> CallbackResult {
             if matches!(key, Key::Tab | Key::TabBack | Key::Esc | Key::Nav | Key::PickRow(_) | Key::Boundary(Boundary::Enter)) { touch(st); arm_focus_look(st, true); }
             let thai = bridge::INPUT_THAI.load(Ordering::SeqCst);
             st.app.engine.set_thai_active(thai);
-            let control = matches!(key, Key::Hotkey(_)) || st.app.engine.is_bubble_key(&key);
+            // A frame arriving during the focus check was still unseen when
+            // this key arrived. Only the capture loop can replace the offer.
+            let presented = st.bubble.presented();
+            let control = matches!(key, Key::Hotkey(_)) || st.app.engine.is_bubble_key(&key) || st.app.engine.rolls_tab(&key);
             let first = matches!(key, Key::Char(_)) && st.app.engine.buffer().is_empty() && !control;
             let boundary = matches!(key, Key::Boundary(_) | Key::Tab);
             let secure = unsafe { IsSecureEventInputEnabled() };
@@ -516,7 +525,7 @@ fn on_event(ty: CGEventType, e: &CGEvent) -> CallbackResult {
                 }
             }
             st.app.engine.auto_safe = st.gate.text() && !secure;
-            let was = st.app.engine.paused; let o = st.app.engine.on_key(key);
+            let was = st.app.engine.paused; let o = st.app.engine.on_mac_key(key, presented);
             if was != st.app.engine.paused { send(UiMsg::Paused(st.app.engine.paused)) }
             run_actions(st, o.actions); st.app.maybe_save();
             // caret moves with every keystroke: follow it while the bubble is up (after the app handled the key)
@@ -550,13 +559,14 @@ fn key_targets_us(target_pid: i64) -> bool {
 /// Keys (or the workspace) moved to another app: its delete unit, a fresh gate, and nothing left on screen from the
 /// last one. The tray's app item follows, and turning typeThai off there takes anything on screen down.
 fn front_changed(st: &mut State, pid: i64, id: &str, name: &str) {
+    cancel_pause(st);
     st.last_pid = pid; st.app.engine.delete_unit = DeleteUnit::of_app(id); st.gate.reset(); st.field_rx = None; st.watch_rx = None; st.preview = None; arm_caret_follow(st);
     let mut a = if id.is_empty() { vec![] } else { st.app.set_front_app(id, if name.is_empty() { id } else { name }) };
     // the new app's caret is somewhere else, and the pill may be up over the old one
     a.extend(st.app.engine.reset()); run_actions(st, a);
 }
 /// A key or a click: the bubble's focus watch waits again, and a look it has in flight is stale.
-fn seen_input(st: &mut State) { st.watch.input(Instant::now()); st.watch_rx = None; st.preview = None; }
+fn seen_input(st: &mut State) { cancel_pause(st); st.watch.input(Instant::now()); st.watch_rx = None; st.preview = None; }
 /// The bubble is up and the user has been quiet (`field::Watch`): look at focus off the tap thread, and take the bubble
 /// down once focus is no longer in a text field (an unknown one keeps it, by the gate's rule).
 fn watch_bubble(st: &mut State, now: Instant) {
@@ -610,6 +620,54 @@ fn service_settings(st: &mut State) {
     run_actions(st, hide);
     send(UiMsg::Settings(snap));
 }
+const TICK: Duration = Duration::from_millis(25);
+
+fn cancel_pause(st: &mut State) {
+    if let Some(t) = st.pause.take() {
+        unsafe { core_foundation::runloop::CFRunLoopTimerInvalidate(t.as_concrete_TypeRef()); }
+    }
+    st.bubble.cancel_prepare();
+}
+
+// Only the final tick before a qualifying pause needs a one-shot. Continuous
+// fast input never queues a timer per character or waits for a position.
+fn schedule_pause(st: &mut State, now: Instant) {
+    let Some(deadline) = st.app.engine.pause_deadline() else { return };
+    if st.pause.is_some() || deadline > now + TICK { return }
+    st.bubble.prepare();
+    let fire = core_foundation::date::CFDate::now().abs_time() + deadline.saturating_duration_since(Instant::now()).as_secs_f64();
+    let timer = CFRunLoopTimer::new(fire, 0., 0, 0, pause_cb, std::ptr::null_mut());
+    CFRunLoop::get_current().add_timer(&timer, unsafe { kCFRunLoopCommonModes });
+    st.pause = Some(timer);
+}
+
+extern "C" fn pause_cb(timer: CFRunLoopTimerRef, _: *mut c_void) {
+    with(|st| {
+        if !st.pause.as_ref().is_some_and(|t| t.as_concrete_TypeRef() == timer) { return }
+        st.pause = None;
+        let now = Instant::now();
+        if st.app.engine.pause_deadline().is_some_and(|t| t <= now) {
+            idle(st, now);
+        }
+    });
+}
+
+fn poll_bubble(st: &mut State) {
+    if !bridge::FRONT_CHANGED.load(Ordering::SeqCst) && st.app.engine.bubble_visible() && !unsafe { IsSecureEventInputEnabled() } {
+        st.bubble.poll();
+    }
+}
+
+fn idle(st: &mut State, now: Instant) {
+    if bridge::FRONT_CHANGED.load(Ordering::SeqCst) { return }
+    if unsafe { IsSecureEventInputEnabled() } {
+        cancel_pause(st);
+        let a = st.app.engine.on_focus(false); run_actions(st, a);
+        return
+    }
+    let a = st.app.engine.on_idle(now); run_actions(st, a);
+}
+
 extern "C" fn timer_cb(_t: CFRunLoopTimerRef, _i: *mut c_void) {
     with(|st| {
         service_settings(st);
@@ -621,7 +679,8 @@ extern "C" fn timer_cb(_t: CFRunLoopTimerRef, _i: *mut c_void) {
             st.tap_try = Some(now);
             if arm_tap(st) { eprintln!("typeThai: event tap created"); send(UiMsg::Permission(false)) }
         }
-        let idle = st.app.engine.on_idle(now); run_actions(st, idle);
+        idle(st, now);
+        schedule_pause(st, now);
         if st.gate.refresh_due(now, false) { field_refresh(st); }
         // another app came to the front without a key or a click the tap saw (a gesture, an app activating itself):
         // the bubble goes now, and the look after it settles decides the preview
@@ -637,7 +696,7 @@ extern "C" fn timer_cb(_t: CFRunLoopTimerRef, _i: *mut c_void) {
         if bridge::REQ_BADGE.lock().unwrap().take().is_some() { preview::request(st, preview::Request::Badge { pin: false }); }
         // the caret under a bubble or preview that is up follows the app's own: the first read after a key is often
         // still the pre-keystroke one, and an app that scrolls (a terminal) moves it while the pill shows
-        st.bubble.poll();
+        poll_bubble(st);
         if st.follow.take(now, st.app.engine.bubble_visible() || st.app.engine.badge_shown()) {
             if st.app.engine.bubble_visible() { st.bubble.refresh() } else { preview::request(st, preview::Request::Move) }
         }
@@ -688,13 +747,13 @@ fn repair_permission_once(state: &std::path::Path, id: &str, version: &str) {
 
 fn capture_thread(app: App, tx: Sender<UiMsg>) {
     TX.with(|t| *t.borrow_mut() = Some(tx.clone()));
-    ST.with(|s| *s.borrow_mut() = Some(State { app, worker: rewrite::Worker::spawn(|| MacHost), last_pid: -1, tap_port: std::ptr::null(), tap: None, tap_try: None, follow: follow::Follow::default(), bubble: bubble::Bubble::start(), keys: focus::Keys::start(), preview: None, gate: field::Gate::default(), ax: ax_worker(), field_rx: None, watch: field::Watch::default(), watch_rx: None, badge_due: Some((std::time::Instant::now(), false)) }));
+    ST.with(|s| *s.borrow_mut() = Some(State { app, worker: rewrite::Worker::spawn(|| MacHost), last_pid: -1, tap_port: std::ptr::null(), tap: None, tap_try: None, follow: follow::Follow::default(), bubble: bubble::Bubble::start(), pause: None, keys: focus::Keys::start(), preview: None, gate: field::Gate::default(), ax: ax_worker(), field_rx: None, watch: field::Watch::default(), watch_rx: None, badge_due: Some((std::time::Instant::now(), false)) }));
     let armed = with(|st| arm_tap(st)).unwrap_or(false);
     if !armed {
         eprintln!("typeThai: no event tap yet; running without it and trying again once Accessibility is granted");
         let _ = tx.send(UiMsg::Permission(true));
     }
-    let timer = CFRunLoopTimer::new(core_foundation::date::CFDate::now().abs_time() + 0.2, 0.025, 0, 0, timer_cb, std::ptr::null_mut());
+    let timer = CFRunLoopTimer::new(core_foundation::date::CFDate::now().abs_time() + 0.2, TICK.as_secs_f64(), 0, 0, timer_cb, std::ptr::null_mut());
     CFRunLoop::get_current().add_timer(&timer, unsafe { kCFRunLoopCommonModes });
     CFRunLoop::run_current();
 }

@@ -28,6 +28,8 @@ pub use settings::{demo_local, LocalDemo};
 #[cfg(windows)] pub use native_win as native;
 
 pub struct BubbleView {
+    #[cfg(target_os = "macos")]
+    ready: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub items: Vec<Opt>, pub layout: Layout,
     /// Highlighted row (Tab applies it); 0 on every new bubble.
     pub selected: usize,
@@ -145,9 +147,19 @@ impl Render for BubbleView {
         // hints are all that is drawn. Their laid-out bounds are recorded every frame and `Ui::reconcile` resizes /
         // re-places the window and refreshes the click cells.
         let (surface, edge) = (t.popover, t.border);
+        #[cfg(target_os = "macos")]
+        let ready = self.ready.clone();
         let root = div().size_full().relative().flex().items_start().justify_start()
             .font(thai_font()).text_size(px(FONT_PX as f32)).text_color(t.popover_foreground)
-            .on_children_prepainted(move |b, _, _| slot.set(b.first().copied()));
+            .on_children_prepainted(move |b, _, _cx| {
+                slot.set(b.first().copied());
+                // Let the frame finish and the queued native show run before enabling row keys.
+                #[cfg(target_os = "macos")]
+                if let Some(flag) = ready.as_ref().filter(|f| !b.is_empty() && !f.load(std::sync::atomic::Ordering::Acquire)) {
+                    let flag = flag.clone();
+                    _cx.foreground_executor().spawn(async move { flag.store(true, std::sync::atomic::Ordering::Release) }).detach();
+                }
+            });
         match l.kind {
             // No panel: each button stands on a solid backing with a shadow of its own, so it reads over any app. One
             // gpui-kit Button per option, as wide as its fixed slot: the highlighted one fills it, larger, the others
@@ -392,7 +404,7 @@ fn open_popup<V: Render>(w: f32, h: f32, cx: &mut App, build: impl FnOnce(&mut A
 }
 fn open_bubble(cx: &mut App) -> Ui {
     let tip = TooltipWin::open(cx);
-    let (handle, view, n) = open_popup(300., 80., cx, |cx| cx.new(|_| BubbleView { items: vec![], selected: 0, focused: Rail::Out, space: false, cycle: None, hold: None, layout: bridge::layout(&[], &[], 600.0, BubbleLayout::Vertical, false), panel: Default::default(), row_bounds: Default::default(), text_bounds: Default::default(), marker: false, update: false, tip: Some(tip) }));
+    let (handle, view, n) = open_popup(300., 80., cx, |cx| cx.new(|_| BubbleView { #[cfg(target_os = "macos")] ready: None, items: vec![], selected: 0, focused: Rail::Out, space: false, cycle: None, hold: None, layout: bridge::layout(&[], &[], 600.0, BubbleLayout::Vertical, false), panel: Default::default(), row_bounds: Default::default(), text_bounds: Default::default(), marker: false, update: false, tip: Some(tip) }));
     Ui { last: None, native: n, handle, view, visible: false, anchor: None, size: (0.0, 0.0), cells: vec![], shift: false }
 }
 
@@ -598,6 +610,16 @@ fn setup(cx: &mut App) {
     Theme::sync_system_appearance(None, cx);
 }
 
+// The capture thread publishes to the existing FIFO first. One outstanding
+// wake covers every change until the UI drains it, including a Show racing
+// the end of a drain. The timer still services tray and settings work.
+#[cfg(target_os = "macos")]
+static RAIL_WAKE: std::sync::LazyLock<(async_channel::Sender<()>, async_channel::Receiver<()>)> =
+    std::sync::LazyLock::new(|| async_channel::bounded(1));
+
+#[cfg(target_os = "macos")]
+pub(crate) fn wake_rail() { let _ = RAIL_WAKE.0.try_send(()); }
+
 /// Run the UI until the capture thread reports `Stopped` (or Quit is chosen and it doesn't answer within 2 s).
 pub fn run(rx: Receiver<UiMsg>) {
     app().run(move |cx| {
@@ -617,7 +639,12 @@ pub fn run(rx: Receiver<UiMsg>) {
                 let mut stop = false;
                 cx.update(|cx| {
                     while let Ok(m) = rx.try_recv() { match m {
-                        UiMsg::Show { items, layout, anchor } => { badge.bubble(true, cx); ui.show(items, layout, anchor, cx); }
+                        UiMsg::Show { items, layout, anchor, #[cfg(target_os = "macos")] ready } => {
+                            badge.bubble(true, cx);
+                            let _placed = ui.show(items, layout, anchor, cx);
+                            #[cfg(target_os = "macos")]
+                            ui.view.update(cx, |v, _| v.ready = _placed.map(|_| ready));
+                        }
                         UiMsg::Move(a) => { ui.reanchor(a, cx); }
                         UiMsg::Hide => { ui.hide(cx); badge.bubble(false, cx) }
                         UiMsg::Badge { lang, anchor, pin } => if pin { badge.pinned(lang, anchor, cx) } else { badge.changed(lang, anchor, cx) },
@@ -688,7 +715,11 @@ pub fn run(rx: Receiver<UiMsg>) {
                     if stop || quit_at.is_some_and(|t| Instant::now() > t) { cx.quit(); }
                 });
                 if stop { break }
-                cx.background_executor().timer(Duration::from_millis(20)).await;
+                let tick = cx.background_executor().timer(Duration::from_millis(20));
+                #[cfg(target_os = "macos")]
+                futures_lite::future::or(tick, async { let _ = RAIL_WAKE.1.recv().await; }).await;
+                #[cfg(windows)]
+                tick.await;
             }
         }).detach();
     });
