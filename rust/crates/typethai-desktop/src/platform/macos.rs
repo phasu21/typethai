@@ -13,6 +13,7 @@ use core_foundation::base::{CFRelease, CFType, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::array::CFArrayRef;
+mod bubble;
 use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop, CFRunLoopTimer, CFRunLoopTimerRef};
 use core_foundation::string::{CFString, CFStringRef};
 use core_graphics::event::{CGEvent, CGEventField, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType, CallbackResult, EventField};
@@ -36,6 +37,9 @@ extern "C" {
     fn AXUIElementSetMessagingTimeout(e: AXUIElementRef, secs: f32) -> i32;
     fn AXIsProcessTrusted() -> bool;
     fn AXUIElementCopyAttributeValue(e: AXUIElementRef, attr: CFStringRef, value: *mut CFTypeRef) -> i32;
+    fn AXUIElementCopyMultipleAttributeValues(e: AXUIElementRef, names: CFArrayRef, options: u32, values: *mut CFArrayRef) -> i32;
+    fn AXValueGetTypeID() -> core_foundation::base::CFTypeID;
+    fn AXValueGetType(v: CFTypeRef) -> u32;
     fn AXUIElementIsAttributeSettable(e: AXUIElementRef, attr: CFStringRef, settable: *mut u8) -> i32;
     fn AXUIElementCopyParameterizedAttributeValue(e: AXUIElementRef, attr: CFStringRef, param: CFTypeRef, value: *mut CFTypeRef) -> i32;
     fn AXValueGetValue(v: CFTypeRef, ty: u32, out: *mut c_void) -> bool;
@@ -62,7 +66,7 @@ const kAXValueCGSizeType: u32 = 2;
 const kAXValueCGRectType: u32 = 3;
 const kAXValueCFRangeType: u32 = 4;
 
-struct State { app: App, worker: rewrite::Worker, last_pid: i64, tap_port: *const c_void, follow: follow::Follow, last_src: &'static str,
+struct State { app: App, worker: rewrite::Worker, last_pid: i64, tap_port: *const c_void, follow: follow::Follow, bubble: bubble::Bubble, last_src: &'static str,
     gate: field::Gate, ax: Sender<Sender<Field>>, field_rx: Option<Receiver<Field>>,
     /// The bubble's focus watch (`field::Watch`) and its look in flight.
     watch: field::Watch, watch_rx: Option<Receiver<Field>>,
@@ -223,6 +227,30 @@ unsafe fn enable_ax_tree(app: AXUIElementRef, pid: i32, bundle: &str) {
 }
 /// The app's AX element (release it), with a short messaging timeout and its AX tree switched on.
 unsafe fn app_element(pid: i32, bundle: &str) -> AXUIElementRef { let e = AXUIElementCreateApplication(pid); AXUIElementSetMessagingTimeout(e, 0.25); enable_ax_tree(e, pid, bundle); e }
+/// Every word start and boundary needs a fresh secure-field verdict before the key is delivered.
+/// Ask for the three attributes together rather than making three serial trips to the focused app.
+unsafe fn focus_attributes(fe: AXUIElementRef) -> (String, bool, bool) {
+    use core_foundation::array::CFArray;
+    let names = CFArray::from_CFTypes(&["AXRole", "AXSubrole", "AXSelectedTextRange"].map(CFString::new));
+    let mut raw = std::ptr::null();
+    let ok = AXUIElementCopyMultipleAttributeValues(fe, names.as_concrete_TypeRef(), 0, &mut raw) == 0;
+    let values = (ok && !raw.is_null()).then(|| CFArray::wrap_under_create_rule(raw));
+    read_focus(values.as_ref(), |name| ax_attr(fe, name))
+}
+
+/// Unsupported attributes can be CFNull or an AX error in an otherwise successful batch. Retry
+/// missing values individually, especially the secure subrole. An error is never a selection range.
+fn read_focus(values: Option<&core_foundation::array::CFArray<CFType>>, read: impl Fn(&str) -> Option<CFType>) -> (String, bool, bool) {
+    let value = |i| values.and_then(|a| a.get(i));
+    let string = |i, name| value(i).and_then(|v| v.downcast::<CFString>())
+        .or_else(|| read(name).and_then(|v| v.downcast::<CFString>())).map(|s| s.to_string());
+    let role = string(0, "AXRole").unwrap_or_default();
+    let secure = string(1, "AXSubrole").as_deref() == Some("AXSecureTextField");
+    let range = value(2).is_some_and(|v| unsafe {
+        v.type_of() == AXValueGetTypeID() && AXValueGetType(v.as_CFTypeRef()) == kAXValueCFRangeType
+    }) || read("AXSelectedTextRange").is_some();
+    (role, secure, range)
+}
 /// Focused element now: (secure, text-field verdict). Goes through the frontmost app's element so its AX tree is on;
 /// right after switching it on the verdict is Unknown (Chromium / Electron build the tree lazily).
 unsafe fn focus_check() -> (bool, Field) {
@@ -231,14 +259,12 @@ unsafe fn focus_check() -> (bool, Field) {
         let Some((pid, bundle, _)) = frontmost() else { return (false, Field::Unknown) };
         let fresh = !ENABLED.lock().unwrap().contains(&pid);
         let app = app_element(pid, &bundle);
-        let s = |e: AXUIElementRef, a: &str| ax_attr(e, a).and_then(|v| v.downcast::<CFString>()).map(|v| v.to_string());
         let r = match focused_element(Some(app)) {
             Some(f) => {
-                let fe = f.as_CFTypeRef() as AXUIElementRef; let role = s(fe, "AXRole").unwrap_or_default();
-                let range = ax_attr(fe, "AXSelectedTextRange").is_some();
+                let fe = f.as_CFTypeRef() as AXUIElementRef; let (role, secure, range) = focus_attributes(fe);
                 // two more round trips, only when the role does not decide
                 let editable = range && !field::TEXT_ROLES.contains(&role.as_str()) && (ax_settable(fe, "AXSelectedTextRange") || ax_settable(fe, "AXValue"));
-                (s(fe, "AXSubrole").as_deref() == Some("AXSecureTextField"), field::ax(Some(&role), range, editable, true, lazy_tree(pid)))
+                (secure, field::ax(Some(&role), range, editable, true, lazy_tree(pid)))
             }
             None => (false, field::ax(None, false, false, ax_attr(app, "AXFocusedWindow").is_some(), lazy_tree(pid))),
         };
@@ -354,19 +380,19 @@ fn run_actions(st: &mut State, acts: Vec<Action>) {
     for a in acts { match a {
         Action::Replace { delete, insert, then } => inject(delete, &insert, then),
         Action::SwitchInput(l) => *bridge::REQ_SWITCH_INPUT.lock().unwrap() = Some(l),
-        Action::Select(i) => send(UiMsg::Select(i)),
-        Action::Focus(f) => send(UiMsg::Focus(f)),
-        Action::SpaceKey(on) => send(UiMsg::SpaceKey(on)),
-        Action::Cycle(c) => send(UiMsg::Cycle(c)),
+        Action::Select(i) => st.bubble.update(UiMsg::Select(i)),
+        Action::Focus(f) => st.bubble.update(UiMsg::Focus(f)),
+        Action::SpaceKey(on) => st.bubble.update(UiMsg::SpaceKey(on)),
+        Action::Cycle(c) => st.bubble.update(UiMsg::Cycle(c)),
         Action::ShowBubble(items) => {
-            send(UiMsg::show(items, st.app.engine.opts.bubble, unsafe { anchor() }));
+            st.bubble.update(UiMsg::show(items, st.app.engine.opts.bubble, Anchor::default()));
             // the tap sees the key before the app moves its caret
             arm_caret_follow(st);
         }
-        Action::HideBubble => { bridge::set_geom(None); send(UiMsg::Hide) }
+        Action::HideBubble => { bridge::set_geom(None); st.bubble.update(UiMsg::Hide) }
         Action::Rewrite(job) => st.worker.submit(job),
         Action::Badge(on) => if on { if offer_badge(st, true) { arm_caret_follow(st) } } else { send(UiMsg::UnpinBadge) },
-        Action::Hold(hold) => { let anchor = hold.filter(|_| !st.app.engine.bubble_visible()).map(|_| unsafe { anchor() }); send(UiMsg::Hold { hold, anchor }) }
+        Action::Hold(hold) => { let anchor = hold.filter(|_| !st.app.engine.bubble_visible()).map(|_| unsafe { anchor() }); st.bubble.update(UiMsg::Hold { hold, anchor }) }
     } }
 }
 
@@ -640,8 +666,9 @@ extern "C" fn timer_cb(_t: CFRunLoopTimerRef, _i: *mut c_void) {
         if bridge::REQ_BADGE.lock().unwrap().take().is_some() { offer_badge(st, false); }
         // the caret under a bubble or preview that is up follows the app's own: the first read after a key is often
         // still the pre-keystroke one, and an app that scrolls (a terminal) moves it while the pill shows
+        st.bubble.poll();
         if st.follow.take(now, st.app.engine.bubble_visible() || st.app.engine.badge_shown()) {
-            if st.app.engine.bubble_visible() { send(UiMsg::Move(unsafe { anchor() })) } else { send(UiMsg::MoveBadge(badge_anchor())) }
+            if st.app.engine.bubble_visible() { st.bubble.refresh() } else { send(UiMsg::MoveBadge(badge_anchor())) }
         }
         if bridge::take(&bridge::REQ_QUIT) { st.app.save_and_wait(); send(UiMsg::Stopped); CFRunLoop::get_current().stop(); }
     });
@@ -690,7 +717,7 @@ fn repair_permission_once(state: &std::path::Path, id: &str, version: &str) {
 
 fn capture_thread(app: App, tx: Sender<UiMsg>) {
     TX.with(|t| *t.borrow_mut() = Some(tx.clone()));
-    ST.with(|s| *s.borrow_mut() = Some(State { app, worker: rewrite::Worker::spawn(|| MacHost), last_pid: -1, tap_port: std::ptr::null(), tap: None, tap_try: None, follow: follow::Follow::default(), last_src: "", gate: field::Gate::default(), ax: ax_worker(), field_rx: None, watch: field::Watch::default(), watch_rx: None, badge_due: Some((std::time::Instant::now(), false)) }));
+    ST.with(|s| *s.borrow_mut() = Some(State { app, worker: rewrite::Worker::spawn(|| MacHost), last_pid: -1, tap_port: std::ptr::null(), tap: None, tap_try: None, follow: follow::Follow::default(), bubble: bubble::Bubble::start(), last_src: "", gate: field::Gate::default(), ax: ax_worker(), field_rx: None, watch: field::Watch::default(), watch_rx: None, badge_due: Some((std::time::Instant::now(), false)) }));
     let armed = with(|st| arm_tap(st)).unwrap_or(false);
     if !armed {
         eprintln!("typeThai: no event tap yet; running without it and trying again once Accessibility is granted");
@@ -745,4 +772,34 @@ pub fn run(app: App) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new().name("typethai-capture".into()).spawn(move || capture_thread(app, tx)).expect("capture thread");
     crate::ui::run(rx); // gpui owns the main thread / NSApplication run loop
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+    use core_foundation::array::CFArray;
+
+    #[test]
+    fn secure_text_and_range_are_read_from_one_batch() {
+        let range = CFRange { location: 3, length: 0 };
+        let value = unsafe { CFType::wrap_under_create_rule(AXValueCreate(kAXValueCFRangeType, &range as *const _ as _)) };
+        let batch = CFArray::from_CFTypes(&[CFString::new("AXTextField").into_CFType(), CFString::new("AXSecureTextField").into_CFType(), value]);
+        assert_eq!(read_focus(Some(&batch), |_| panic!("unexpected extra read")), ("AXTextField".into(), true, true));
+    }
+
+    #[test]
+    fn missing_attributes_retry_the_secure_check_and_errors_are_not_ranges() {
+        let error = -25205i32; // kAXErrorAttributeUnsupported
+        let value = unsafe { CFType::wrap_under_create_rule(AXValueCreate(5, &error as *const _ as _)) };
+        let batch = CFArray::from_CFTypes(&[CFString::new("AXTextField").into_CFType(), value.clone(), value]);
+        for values in [Some(&batch), None] {
+            let verdict = read_focus(values, |name| match name {
+                "AXRole" => Some(CFString::new("AXTextField").into_CFType()),
+                "AXSubrole" => Some(CFString::new("AXSecureTextField").into_CFType()),
+                "AXSelectedTextRange" => None,
+                _ => unreachable!(),
+            });
+            assert_eq!(verdict, ("AXTextField".into(), true, false));
+        }
+    }
 }
