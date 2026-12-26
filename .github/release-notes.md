@@ -1,5 +1,8 @@
 **typeThai** fixes Thai typed on the wrong keyboard layout, in both directions, from a suggestion bubble at your caret.
 
+**Fixed in 0.5.33**
+- **On macOS, Tab could close a suggestion without applying it.** If an app briefly fails to answer a background focus check while you hold Tab, typeThai now keeps the visible suggestion until you release the key. It still checks the focused field before changing any text.
+
 **Fixed in 0.5.32**
 - **On macOS, Tab could dismiss a visible suggestion without applying it.** When a key event didn’t identify the target app,
   typeThai could mistake a focus check for an app switch. It now checks which app is in front before handling the key.

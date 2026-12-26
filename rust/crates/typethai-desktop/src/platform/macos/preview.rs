@@ -1,7 +1,7 @@
 //! Optional AX work runs on the background AX thread. None of these answers
 //! authorizes a key. Each request has its own receiver, dropped on new input.
 use super::*;
-use crate::engine::Hold;
+use crate::engine::{Engine, Hold};
 use std::sync::mpsc::{self, TryRecvError};
 
 #[derive(Clone, Copy)]
@@ -16,7 +16,7 @@ use Request::*;
 pub(super) struct Pending {
     request: Request,
     pid: i64,
-    reply: Receiver<(bool, Option<Anchor>)>,
+    reply: Receiver<(Option<bool>, Option<Anchor>)>,
 }
 
 pub(super) fn cancel_hold(st: &mut State) {
@@ -34,8 +34,8 @@ pub(super) fn request(st: &mut State, request: Request) {
     let pid = st.last_pid;
     let (tx, reply) = mpsc::channel();
     let job = move || {
-        let text = matches!(request, Move) || focus::background(pid) != Field::NotText;
-        let at = (text && (matches!(request, Hold(_) | Move) || badge && !matches!(request, Look { key: true })))
+        let text = if matches!(request, Move) { Some(true) } else { focus::preview_text(pid) };
+        let at = (text == Some(true) && (matches!(request, Hold(_) | Move) || badge && !matches!(request, Look { key: true })))
             .then(|| autoreleasepool(|_| caret_anchor().0));
         let _ = tx.send((text, at));
     };
@@ -53,10 +53,11 @@ pub(super) fn poll(st: &mut State) {
     };
     let Pending { request, pid, .. } = pending;
     if st.last_pid != pid || frontmost().is_none_or(|(front, _, _)| front as i64 != pid) { return }
-    let text = text && !unsafe { IsSecureEventInputEnabled() };
+    let verdict = if unsafe { IsSecureEventInputEnabled() } { Some(false) } else { text };
+    let text = verdict == Some(true);
     match request {
         Look { key } => {
-            let mut acts = if key { st.app.engine.set_field(text) } else { st.app.engine.on_focus(text) };
+            let mut acts = apply_look(&mut st.app.engine, key, st.bubble.presented(), verdict);
             // Focus and placement came from this one look. Don't ask again to pin it.
             acts.retain(|a| !matches!(a, Action::Badge(true)));
             run_actions(st, acts);
@@ -78,5 +79,55 @@ fn publish(st: &mut State, at: Option<Anchor>, pin: bool) {
     if let Some(anchor) = crate::badge::anchor_for(on, e.bubble_visible(), || false, || at) {
         send(UiMsg::Badge { lang: source_lang(), anchor, pin });
         if pin { arm_caret_follow(st) }
+    }
+}
+
+fn apply_look(engine: &mut Engine, key: bool, presented: bool, text: Option<bool>) -> Vec<Action> {
+    // An unanswered key look must not reset a row awaiting Tab-up. The
+    // release or rolled key still needs its own fresh check and presentation.
+    if key && text.is_none() && presented && engine.tab_armed() { return vec![] }
+    let text = text.unwrap_or(false);
+    if key { engine.set_field(text) } else { engine.on_focus(text) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{bare_engine_for_test, CompleteMode, TabKey};
+    use typethai_core::completer::Completer;
+
+    fn offered(mode: TabKey) -> Engine {
+        let mut e = bare_engine_for_test();
+        e.opts.tab_key = mode;
+        e.opts.complete = CompleteMode::Pause;
+        e.en_comp = Some(Completer::new([("help".into(), 30.)]));
+        e.on_key(Key::Char('h'));
+        e.on_idle(e.pause_deadline().unwrap());
+        assert!(e.bubble_visible());
+        e
+    }
+
+    #[test]
+    fn inconclusive_key_look_preserves_only_an_armed_visible_tab() {
+        for mode in [TabKey::Cycle, TabKey::Accept] {
+            let mut e = offered(mode);
+            assert!(e.on_mac_key(Key::Tab, true).swallow);
+            assert!(apply_look(&mut e, true, true, None).is_empty());
+            assert!(e.bubble_visible() && e.is_bubble_key(&Key::TabUp));
+            // Simulate a checked release. A duplicate must never apply another row.
+            let up = e.on_mac_key(Key::TabUp, true);
+            assert!(up.swallow);
+            assert_eq!(up.actions.iter().filter(|a| matches!(a, Action::Replace { .. })).count(), 1);
+            assert!(e.on_mac_key(Key::TabUp, true).actions.is_empty());
+
+            for (key, presented, text) in [(true, true, Some(false)), (false, true, None), (true, false, None)] {
+                let mut e = offered(mode);
+                e.on_mac_key(Key::Tab, presented);
+                assert!(apply_look(&mut e, key, presented, text).contains(&Action::HideBubble));
+                assert!(!e.is_bubble_key(&Key::TabUp));
+            }
+            let mut e = offered(mode);
+            assert!(apply_look(&mut e, true, true, None).contains(&Action::HideBubble));
+        }
     }
 }

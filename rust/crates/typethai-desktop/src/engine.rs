@@ -745,6 +745,10 @@ impl Engine {
         self.on_key(key)
     }
 
+    /// Only a pending row choice, never an ordinary Tab, spent chord or active cycle alone.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn tab_armed(&self) -> bool { self.tab == TabChord::Armed && self.bubble_visible() }
+
     /// A letter rolled over Tab can commit an edit just like Tab-up.
     #[cfg(target_os = "macos")]
     pub(crate) fn rolls_tab(&self, key: &Key) -> bool {

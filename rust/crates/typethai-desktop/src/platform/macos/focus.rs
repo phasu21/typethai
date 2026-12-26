@@ -19,7 +19,7 @@ impl Keys {
         std::thread::Builder::new().name("typethai-focus".into()).spawn(move || {
             let mut editor = Editor::new();
             for (pid, reply) in rx {
-                let result = check(pid, Some(&mut editor));
+                let result = check(pid, Some(&mut editor)).ok();
                 let _ = reply.send(result);
             }
         }).expect("focus thread");
@@ -88,17 +88,31 @@ pub(super) fn background(pid: i64) -> Field {
     check(pid, None).map_or(Field::NotText, |(field, _)| field)
 }
 
-fn check(expected: i64, mut editor: Option<&mut Editor>) -> Reply {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failure { CannotComplete, Denied }
+use Failure::*;
+
+// None is an inconclusive AX message, never a positive focus verdict. Keys
+// reject both errors and the gate and idle watch still treat both as non-text.
+pub(super) fn preview_text(pid: i64) -> Option<bool> {
+    match check(pid, None) {
+        Ok((field, _)) => Some(field != Field::NotText),
+        Err(CannotComplete) => None,
+        Err(Denied) => Some(false),
+    }
+}
+
+fn check(expected: i64, mut editor: Option<&mut Editor>) -> Result<(Field, bool), Failure> {
     autoreleasepool(|_| unsafe {
-        if IsSecureEventInputEnabled() || !ax_trusted() { return None }
-        let (pid, bundle, _) = frontmost()?;
-        if (expected > 0 && pid as i64 != expected) || pid == std::process::id() as i32 { return None }
+        if IsSecureEventInputEnabled() || !ax_trusted() { return Err(Denied) }
+        let (pid, bundle, _) = frontmost().ok_or(Denied)?;
+        if (expected > 0 && pid as i64 != expected) || pid == std::process::id() as i32 { return Err(Denied) }
         let fresh = !ENABLED.lock().unwrap().contains(&pid);
         let raw = app_element(pid, &bundle);
-        if raw.is_null() { return None }
+        if raw.is_null() { return Err(Denied) }
         let app = CFType::wrap_under_create_rule(raw);
         let app = app.as_CFTypeRef();
-        let element = focus_element(app).ok()?;
+        let element = focus_element(app)?;
         let changed = editor.as_ref().is_some_and(|e| e.changed(&element));
         let known = field::known_text_app(&bundle);
         let lazy = lazy_tree(pid);
@@ -116,41 +130,42 @@ fn check(expected: i64, mut editor: Option<&mut Editor>) -> Reply {
             if let Some(e) = &mut editor { e.first = set; }
             field::ax(Some(&role), range, set.is_some(), true, lazy)
         } else {
-            field::ax(None, false, false, attr(app, "AXFocusedWindow").ok()?.is_some(), lazy)
+            field::ax(None, false, false, attr(app, "AXFocusedWindow")?.is_some(), lazy)
         };
-        if IsSecureEventInputEnabled() || frontmost()?.0 != pid { return None }
+        if IsSecureEventInputEnabled() || frontmost().ok_or(Denied)?.0 != pid { return Err(Denied) }
         if let Some(e) = editor { e.previous = Some(element); }
         let field = if known { Field::Text } else if fresh && lazy && field != Field::Text { Field::Unknown } else { field };
-        Some((field, changed))
+        Ok((field, changed))
     })
 }
 
 // A missing optional attribute is normal. A messaging error, invalid element,
 // disabled API or bogus success without a value must not have that meaning.
-unsafe fn attr(e: AXUIElementRef, name: &str) -> Result<Option<CFType>, ()> {
+unsafe fn attr(e: AXUIElementRef, name: &str) -> Result<Option<CFType>, Failure> {
     let mut v = std::ptr::null();
     match AXUIElementCopyAttributeValue(e, CFString::new(name).as_concrete_TypeRef(), &mut v) {
         0 if !v.is_null() => Ok(Some(CFType::wrap_under_create_rule(v))),
         -25205 | -25212 => Ok(None), // kAXErrorAttributeUnsupported / kAXErrorNoValue
-        _ => Err(()),
+        -25204 => Err(CannotComplete), // kAXErrorCannotComplete
+        _ => Err(Denied),
     }
 }
 
-unsafe fn focus_element(app: AXUIElementRef) -> Result<Option<CFType>, ()> {
+unsafe fn focus_element(app: AXUIElementRef) -> Result<Option<CFType>, Failure> {
     let raw = AXUIElementCreateSystemWide();
-    if raw.is_null() { return Err(()) }
+    if raw.is_null() { return Err(Denied) }
     let system = CFType::wrap_under_create_rule(raw);
     let f = match attr(system.as_CFTypeRef(), "AXFocusedUIElement")? {
         Some(f) => Some(f),
         None => attr(app, "AXFocusedUIElement")?,
     };
     if let Some(f) = &f {
-        if f.type_of() != AXUIElementGetTypeID() { return Err(()) }
+        if f.type_of() != AXUIElementGetTypeID() { return Err(Denied) }
     }
     Ok(f)
 }
 
-unsafe fn attributes(fe: AXUIElementRef, known: bool) -> Option<(String, bool)> {
+unsafe fn attributes(fe: AXUIElementRef, known: bool) -> Result<(String, bool), Failure> {
     let names = CFArray::from_CFTypes(&["AXRole", "AXSubrole", RANGE].map(CFString::new));
     let mut raw = std::ptr::null();
     let ok = AXUIElementCopyMultipleAttributeValues(fe, names.as_concrete_TypeRef(), 0, &mut raw) == 0;
@@ -167,27 +182,35 @@ fn valid_range(v: &CFType) -> bool {
     }
 }
 
-fn read(values: Option<&CFArray<CFType>>, known: bool, mut retry: impl FnMut(&str) -> Result<Option<CFType>, ()>) -> Option<(String, bool)> {
+fn read(values: Option<&CFArray<CFType>>, known: bool, mut retry: impl FnMut(&str) -> Result<Option<CFType>, Failure>) -> Result<(String, bool), Failure> {
     let value = |i| values.and_then(|a| a.get(i));
     let string = |v: &CFType| v.downcast::<CFString>().map(|s| s.to_string()).filter(|s| !s.is_empty());
+    // A failed subrole retry must not mask an already visible secure role.
+    let role = value(0).and_then(|v| string(&v));
+    if role.as_deref() == Some("AXSecureTextField") { return Err(Denied) }
     // Even an unsupported slot in a successful batch can resolve to a secure
     // subrole on a direct read. Only an explicit absence is a normal omission.
     let subrole = match value(1).and_then(|v| string(&v)) {
         Some(s) => Some(s),
-        None => match retry("AXSubrole").ok()? {
-            Some(v) => Some(string(&v)?),
+        None => match retry("AXSubrole")? {
+            Some(v) => Some(string(&v).ok_or(Denied)?),
             None => None,
         },
     };
-    if subrole.as_deref() == Some("AXSecureTextField") { return None }
-    let role = value(0).and_then(|v| string(&v));
-    if known && role.is_none() { return Some((String::new(), false)) }
-    let role = match role { Some(s) => s, None => string(&retry("AXRole").ok()??)? };
-    if role == "AXSecureTextField" { return None }
-    if known { return Some((role, false)) }
+    if subrole.as_deref() == Some("AXSecureTextField") { return Err(Denied) }
+    if known && role.is_none() { return Ok((String::new(), false)) }
+    let role = match role {
+        Some(s) => s,
+        None => {
+            let s = string(&retry("AXRole")?.ok_or(Denied)?).ok_or(Denied)?;
+            if s == "AXSecureTextField" { return Err(Denied) }
+            s
+        }
+    };
+    if known { return Ok((role, false)) }
     let range = !field::TEXT_ROLES.contains(&role.as_str()) &&
-        (value(2).is_some_and(|v| valid_range(&v)) || retry(RANGE).ok()?.is_some_and(|v| valid_range(&v)));
-    Some((role, range))
+        (value(2).is_some_and(|v| valid_range(&v)) || retry(RANGE)?.is_some_and(|v| valid_range(&v)));
+    Ok((role, range))
 }
 
 #[cfg(test)]
@@ -204,10 +227,10 @@ mod tests {
     #[test]
     fn batch_is_sufficient_and_secure_wins_even_for_known_apps() {
         let ordinary = CFArray::from_CFTypes(&[string("AXTextArea"), string("AXStandard"), range()]);
-        assert_eq!(read(Some(&ordinary), false, |_| panic!()), Some(("AXTextArea".into(), true)));
+        assert_eq!(read(Some(&ordinary), false, |_| panic!()), Ok(("AXTextArea".into(), true)));
         let secure = CFArray::from_CFTypes(&[string("AXTextField"), string("AXSecureTextField"), range()]);
         for known in [false, true] {
-            assert_eq!(read(Some(&secure), known, |_| panic!()), None);
+            assert_eq!(read(Some(&secure), known, |_| panic!()), Err(Denied));
         }
     }
 
@@ -216,12 +239,22 @@ mod tests {
         let batch = CFArray::from_CFTypes(&[string("AXTextArea"), error(), error()]);
         let short = CFArray::from_CFTypes(&[string("AXTextArea")]);
         for values in [Some(&batch), Some(&short), None] {
-            for retry in [Ok(Some(string("AXSecureTextField"))), Ok(Some(error())), Err(())] {
+            for retry in [Ok(Some(string("AXSecureTextField"))), Ok(Some(error())), Err(Denied)] {
                 assert_eq!(read(values, false, |name| {
                     assert_eq!(name, "AXSubrole");
                     retry.clone()
-                }), None);
+                }), Err(Denied));
             }
+        }
+    }
+
+    #[test]
+    fn a_messaging_failure_cannot_mask_an_explicit_secure_role() {
+        let ordinary = CFArray::from_CFTypes(&[string("AXTextField"), error()]);
+        let secure = CFArray::from_CFTypes(&[string("AXSecureTextField"), error()]);
+        for known in [false, true] {
+            assert_eq!(read(Some(&ordinary), known, |_| Err(CannotComplete)), Err(CannotComplete));
+            assert_eq!(read(Some(&secure), known, |_| Err(CannotComplete)), Err(Denied));
         }
     }
 
@@ -231,16 +264,16 @@ mod tests {
         assert_eq!(read(Some(&batch), false, |name| {
             assert_eq!(name, "AXSubrole");
             Ok(None)
-        }), Some(("AXTextArea".into(), true)));
+        }), Ok(("AXTextArea".into(), true)));
         for bad in [error(), string("bad"), value(kAXValueCFRangeType, CFRange { location: -1, length: 0 })] {
             let batch = CFArray::from_CFTypes(&[string("AXTextArea"), string("AXStandard"), bad.clone()]);
             assert_eq!(read(Some(&batch), false, |name| {
                 assert_eq!(name, RANGE);
                 Ok(Some(bad.clone()))
-            }), Some(("AXTextArea".into(), false)));
+            }), Ok(("AXTextArea".into(), false)));
         }
         let combo = CFArray::from_CFTypes(&[string("AXComboBox"), string("AXStandard"), error()]);
-        assert_eq!(read(Some(&combo), false, |_| panic!()), Some(("AXComboBox".into(), false)));
+        assert_eq!(read(Some(&combo), false, |_| panic!()), Ok(("AXComboBox".into(), false)));
     }
 
     #[test]
