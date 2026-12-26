@@ -200,12 +200,17 @@ fn frontmost() -> Option<(i32, String, String)> {
         Some((app.processIdentifier(), app.bundleIdentifier().map(|s| s.to_string()).unwrap_or_default(), app.localizedName().map(|s| s.to_string()).unwrap_or_default()))
     }
 }
-/// Bundle id and display name of the app a key goes to (the frontmost app when the event names no pid); empty when
-/// unknown.
+/// The tap and the focus timer must compare the same app identity. A missing
+/// event target is not a process: storing it would make the settled look
+/// after Tab-down reset the held key even when focus never moved.
+fn key_pid(target: i64, front: impl FnOnce() -> Option<i32>) -> Option<i64> {
+    if target > 0 { return Some(target) }
+    front().filter(|&pid| pid > 0).map(i64::from)
+}
+/// Bundle id and display name of the resolved process; empty when unknown.
 fn app_of(pid: i64) -> (String, String) {
     autoreleasepool(|_| {
-        let app = if pid > 0 { objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid as i32) }
-            else { objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication() };
+        let app = objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid as i32);
         let Some(a) = app else { return (String::new(), String::new()) };
         (a.bundleIdentifier().map(|s| s.to_string()).unwrap_or_default(), a.localizedName().map(|s| s.to_string()).unwrap_or_default())
     })
@@ -475,7 +480,12 @@ fn on_event(ty: CGEventType, e: &CGEvent) -> CallbackResult {
         CGEventType::KeyDown | CGEventType::KeyUp => {
             // every keystroke, whatever becomes of it: typing takes the input-language preview down
             if matches!(ty, CGEventType::KeyDown) { seen_input(st); let a = st.app.engine.on_keystroke(Instant::now()); run_actions(st, a); }
-            let pid = e.get_integer_value_field(EventField::EVENT_TARGET_UNIX_PROCESS_ID as CGEventField);
+            let target = e.get_integer_value_field(EventField::EVENT_TARGET_UNIX_PROCESS_ID as CGEventField);
+            let Some(pid) = key_pid(target, || frontmost().map(|(pid, _, _)| pid)) else {
+                // Never borrow the previous app's context for an unidentified key.
+                missed_input(st);
+                return false
+            };
             if typing_in_our_window(st, pid) { return false }
             let code = e.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
             let key = if matches!(ty, CGEventType::KeyUp) {
@@ -545,16 +555,12 @@ static TAP_PORT: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::Atomi
 /// the bubble and the preview down. The look that follows tells the preview whether focus is still in a text field.
 fn tap_disabled(st: &mut State, timeout: bool) {
     eprintln!("typeThai: macOS switched the event tap off ({}); back on, and the keys typed meanwhile were not seen", if timeout { "too slow" } else { "user input" });
+    missed_input(st);
+}
+fn missed_input(st: &mut State) {
     st.gate.reset(); st.field_rx = None; seen_input(st);
     let a = st.app.engine.keys_missed(); run_actions(st, a);
     arm_focus_look(st, true);
-}
-/// Keys aimed at this process (the Settings window) are left alone, so the field can be typed in.
-fn key_targets_us(target_pid: i64) -> bool {
-    let us = std::process::id() as i64;
-    if target_pid == us { return true }
-    if target_pid > 0 { return false }
-    frontmost().is_some_and(|(pid, _, _)| pid as i64 == us)
 }
 /// Keys (or the workspace) moved to another app: its delete unit, a fresh gate, and nothing left on screen from the
 /// last one. The tray's app item follows, and turning typeThai off there takes anything on screen down.
@@ -583,8 +589,8 @@ fn watch_bubble(st: &mut State, now: Instant) {
     }
 }
 fn typing_in_our_window(st: &mut State, target_pid: i64) -> bool {
-    if !key_targets_us(target_pid) { return false }
     let us = std::process::id() as i64;
+    if target_pid != us { return false }
     if st.last_pid != us {
         st.last_pid = us;
         // the Settings window has focus: no caret of ours to sit over, and the preview belongs to the app behind it
@@ -802,4 +808,60 @@ pub fn run(app: App) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new().name("typethai-capture".into()).spawn(move || capture_thread(app, tx)).expect("capture thread");
     crate::ui::run(rx); // gpui owns the main thread / NSApplication run loop
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{bare_engine_for_test, CompleteMode, TabKey};
+    use typethai_core::completer::Completer;
+
+    #[test]
+    fn a_key_uses_its_own_target_or_the_current_front_app() {
+        assert_eq!(key_pid(17, || panic!("unnecessary workspace lookup")), Some(17));
+        assert_eq!(key_pid(0, || Some(17)), Some(17));
+        assert_eq!(key_pid(-1, || Some(18)), Some(18));
+        assert_eq!(key_pid(0, || None), None);
+        assert_eq!(key_pid(0, || Some(-1)), None);
+    }
+
+    #[test]
+    fn a_missing_target_does_not_cancel_tab_at_the_settled_focus_look() {
+        // Before the fix the tap stored zero. On the first tick at or after
+        // SETTLE, focus_look saw 17 != 0 and front_changed cleared the chord.
+        for (down, up) in [(0, 0), (0, 17), (17, 0), (17, 17)] {
+            for ms in [40, 55, 90, 120, 180] {
+                let mut e = bare_engine_for_test();
+                e.opts.tab_key = TabKey::Cycle;
+                e.opts.complete = CompleteMode::Pause;
+                e.opts.tab_hold = Duration::from_millis(200);
+                e.en_comp = Some(Completer::new([("help".into(), 30.)]));
+                e.on_key(Key::Char('h'));
+                e.on_idle(e.pause_deadline().unwrap());
+                assert!(e.bubble_visible());
+
+                let front = || Some(17);
+                let pid = key_pid(down, front).unwrap();
+                let tab = translate(0x30, 0).unwrap();
+                let start = Instant::now();
+                assert!(e.on_mac_key(tab, true).swallow);
+                let mut elapsed = TICK;
+                while elapsed <= Duration::from_millis(ms) {
+                    e.on_idle(start + elapsed);
+                    if elapsed >= field::SETTLE { assert_eq!(pid, i64::from(front().unwrap())); }
+                    elapsed += TICK;
+                }
+                assert_eq!(key_pid(up, front), Some(pid));
+                assert!(e.is_bubble_key(&Key::TabUp));
+                let release = e.on_mac_key(Key::TabUp, true);
+                assert!(release.swallow);
+                assert_eq!(release.actions.iter().filter(|a| matches!(a, Action::Replace { .. })).count(), 1);
+                assert!(release.actions.contains(&Action::Replace { delete: 0, insert: "elp".into(), then: None }));
+                assert!(e.bubble_visible());
+                // The active cycle still routes releases. A second one must not edit again.
+                let extra = e.on_mac_key(Key::TabUp, true);
+                assert!(!extra.swallow && extra.actions.is_empty());
+            }
+        }
+    }
 }

@@ -1,9 +1,13 @@
 **typeThai** fixes Thai typed on the wrong keyboard layout, in both directions, from a suggestion bubble at your caret.
 
-**Fixed in 0.5.31 for macOS**
-- **Less typing lag.** typeThai now spends less time waiting for the focused app to respond while you type.
-- **Suggestions appear sooner after a short pause.** The suggestion bar can now appear even when the caret position arrives late.
-- **Quick Tab presses are more reliable.** If the suggestion appears while Tab is down, releasing Tab can apply it. If it stays hidden, Tab works as usual.
+**Fixed in 0.5.32**
+- **On macOS, Tab could dismiss a visible suggestion without applying it.** When a key event didn’t identify the target app,
+  typeThai could mistake a focus check for an app switch. It now checks which app is in front before handling the key.
+
+**Fixed in 0.5.31**
+- **Less typing lag on macOS.** typeThai now spends less time waiting for the focused app to respond while you type.
+- **On macOS, suggestions appear sooner after a short pause.** The suggestion bar can now appear even when the caret position arrives late.
+- **Quick Tab presses are more reliable on macOS.** If the suggestion appears while Tab is down, releasing Tab can apply it. If it stays hidden, Tab works as usual.
 
 **Fixed in 0.5.30**
 - **English words like `grid` are no longer offered as Thai nonsense like `เพรก`.** Words that are real in both
