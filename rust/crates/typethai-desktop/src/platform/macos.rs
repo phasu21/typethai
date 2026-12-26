@@ -14,6 +14,8 @@ use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::array::CFArrayRef;
 mod bubble;
+mod focus;
+mod preview;
 use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop, CFRunLoopTimer, CFRunLoopTimerRef};
 use core_foundation::string::{CFString, CFStringRef};
 use core_graphics::event::{CGEvent, CGEventField, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType, CallbackResult, EventField};
@@ -31,6 +33,7 @@ type AXUIElementRef = *const c_void;
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+    fn AXUIElementGetTypeID() -> core_foundation::base::CFTypeID;
     fn AXUIElementCreateSystemWide() -> AXUIElementRef;
     fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
     fn AXUIElementSetAttributeValue(e: AXUIElementRef, attr: CFStringRef, value: CFTypeRef) -> i32;
@@ -66,8 +69,9 @@ const kAXValueCGSizeType: u32 = 2;
 const kAXValueCGRectType: u32 = 3;
 const kAXValueCFRangeType: u32 = 4;
 
-struct State { app: App, worker: rewrite::Worker, last_pid: i64, tap_port: *const c_void, follow: follow::Follow, bubble: bubble::Bubble, last_src: &'static str,
-    gate: field::Gate, ax: Sender<Sender<Field>>, field_rx: Option<Receiver<Field>>,
+struct State { app: App, worker: rewrite::Worker, last_pid: i64, tap_port: *const c_void, follow: follow::Follow, bubble: bubble::Bubble,
+    keys: focus::Keys, preview: Option<preview::Pending>,
+    gate: field::Gate, ax: std::sync::mpsc::SyncSender<AxJob>, field_rx: Option<Receiver<Field>>,
     /// The bubble's focus watch (`field::Watch`) and its look in flight.
     watch: field::Watch, watch_rx: Option<Receiver<Field>>,
     /// When the next look at focus is due, and whether a keystroke armed it (a click, an app switch or a key may have
@@ -226,63 +230,28 @@ unsafe fn enable_ax_tree(app: AXUIElementRef, pid: i32, bundle: &str) {
     eprintln!("typethai: AX tree enable pid {pid} {bundle}: AXManualAccessibility={} AXEnhancedUserInterface={}", r1 == 0, if is_chromium_browser(bundle) { (r2 == 0).to_string() } else { "n/a".into() });
 }
 /// The app's AX element (release it), with a short messaging timeout and its AX tree switched on.
-unsafe fn app_element(pid: i32, bundle: &str) -> AXUIElementRef { let e = AXUIElementCreateApplication(pid); AXUIElementSetMessagingTimeout(e, 0.25); enable_ax_tree(e, pid, bundle); e }
-/// Every word start and boundary needs a fresh secure-field verdict before the key is delivered.
-/// Ask for the three attributes together rather than making three serial trips to the focused app.
-unsafe fn focus_attributes(fe: AXUIElementRef) -> (String, bool, bool) {
-    use core_foundation::array::CFArray;
-    let names = CFArray::from_CFTypes(&["AXRole", "AXSubrole", "AXSelectedTextRange"].map(CFString::new));
-    let mut raw = std::ptr::null();
-    let ok = AXUIElementCopyMultipleAttributeValues(fe, names.as_concrete_TypeRef(), 0, &mut raw) == 0;
-    let values = (ok && !raw.is_null()).then(|| CFArray::wrap_under_create_rule(raw));
-    read_focus(values.as_ref(), |name| ax_attr(fe, name))
-}
-
-/// Unsupported attributes can be CFNull or an AX error in an otherwise successful batch. Retry
-/// missing values individually, especially the secure subrole. An error is never a selection range.
-fn read_focus(values: Option<&core_foundation::array::CFArray<CFType>>, read: impl Fn(&str) -> Option<CFType>) -> (String, bool, bool) {
-    let value = |i| values.and_then(|a| a.get(i));
-    let string = |i, name| value(i).and_then(|v| v.downcast::<CFString>())
-        .or_else(|| read(name).and_then(|v| v.downcast::<CFString>())).map(|s| s.to_string());
-    let role = string(0, "AXRole").unwrap_or_default();
-    let secure = string(1, "AXSubrole").as_deref() == Some("AXSecureTextField");
-    let range = value(2).is_some_and(|v| unsafe {
-        v.type_of() == AXValueGetTypeID() && AXValueGetType(v.as_CFTypeRef()) == kAXValueCFRangeType
-    }) || read("AXSelectedTextRange").is_some();
-    (role, secure, range)
-}
-/// Focused element now: (secure, text-field verdict). Goes through the frontmost app's element so its AX tree is on;
-/// right after switching it on the verdict is Unknown (Chromium / Electron build the tree lazily).
-unsafe fn focus_check() -> (bool, Field) {
-    if IsSecureEventInputEnabled() { return (true, Field::Unknown) }
-    autoreleasepool(|_| {
-        let Some((pid, bundle, _)) = frontmost() else { return (false, Field::Unknown) };
-        let fresh = !ENABLED.lock().unwrap().contains(&pid);
-        let app = app_element(pid, &bundle);
-        let r = match focused_element(Some(app)) {
-            Some(f) => {
-                let fe = f.as_CFTypeRef() as AXUIElementRef; let (role, secure, range) = focus_attributes(fe);
-                // two more round trips, only when the role does not decide
-                let editable = range && !field::TEXT_ROLES.contains(&role.as_str()) && (ax_settable(fe, "AXSelectedTextRange") || ax_settable(fe, "AXValue"));
-                (secure, field::ax(Some(&role), range, editable, true, lazy_tree(pid)))
-            }
-            None => (false, field::ax(None, false, false, ax_attr(app, "AXFocusedWindow").is_some(), lazy_tree(pid))),
-        };
-        CFRelease(app as CFTypeRef);
-        let f = if field::known_text_app(&bundle) { Field::Text } else if fresh && r.1 != Field::Text { Field::Unknown } else { r.1 };
-        (r.0, f)
-    })
-}
-/// Closed-gate re-checks off the tap thread (AX calls are synchronous IPC to the focused app).
-fn ax_worker() -> Sender<Sender<Field>> {
-    let (tx, rx) = std::sync::mpsc::channel::<Sender<Field>>();
-    let _ = std::thread::Builder::new().name("typethai-ax".into()).spawn(move || for reply in rx { let _ = reply.send(unsafe { focus_check() }.1); });
+unsafe fn app_element(pid: i32, bundle: &str) -> AXUIElementRef { let e = AXUIElementCreateApplication(pid); if e.is_null() { return e } AXUIElementSetMessagingTimeout(e, 0.25); enable_ax_tree(e, pid, bundle); e }
+/// Optional work never queues behind or ahead of a key. Bound the queue too:
+/// clients that stop replying must not accumulate work on every focus change.
+type AxJob = Box<dyn FnOnce() + Send>;
+fn ax_worker() -> std::sync::mpsc::SyncSender<AxJob> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<AxJob>(4);
+    let _ = std::thread::Builder::new().name("typethai-ax".into()).spawn(move || for job in rx { job() });
     tx
+}
+fn background_field(st: &State) -> Option<Receiver<Field>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let pid = st.last_pid;
+    st.ax.try_send(Box::new(move || {
+        let field = focus::background(pid);
+        let _ = tx.send(field);
+    })).ok()?;
+    Some(rx)
 }
 /// The next key picks the reply up (`field_collect`).
 fn field_refresh(st: &mut State) {
-    let (tx, rx) = std::sync::mpsc::channel();
-    if st.ax.send(tx).is_ok() { st.field_rx = Some(rx) } else { st.gate.answer(None, Instant::now()) }
+    st.field_rx = background_field(st);
+    if st.field_rx.is_none() { st.gate.answer(None, Instant::now()) }
 }
 /// Takes the off-thread reply if it is in; never waits (see `Gate::must_ask`).
 fn field_collect(st: &mut State) {
@@ -361,12 +330,6 @@ pub fn caret_anchor() -> (Anchor, String) {
     }
 }
 pub fn ax_trusted() -> bool { unsafe { AXIsProcessTrusted() } }
-unsafe fn anchor() -> Anchor {
-    let (a, info) = caret_anchor();
-    let src = crate::placement::source_of(&a, &crate::placement::Opts::default()).map(|s| s.name()).unwrap_or("none");
-    with(|st| if st.last_src != src { st.last_src = src; eprintln!("typethai: bubble anchor {info}"); });
-    a
-}
 /// Where the last click outside the bubble landed (global top-left points).
 static LAST_CLICK: std::sync::Mutex<Option<(f64, f64)>> = std::sync::Mutex::new(None);
 fn mouse_location() -> Option<(f64, f64)> {
@@ -391,8 +354,9 @@ fn run_actions(st: &mut State, acts: Vec<Action>) {
         }
         Action::HideBubble => { bridge::set_geom(None); st.bubble.update(UiMsg::Hide) }
         Action::Rewrite(job) => st.worker.submit(job),
-        Action::Badge(on) => if on { if offer_badge(st, true) { arm_caret_follow(st) } } else { send(UiMsg::UnpinBadge) },
-        Action::Hold(hold) => { let anchor = hold.filter(|_| !st.app.engine.bubble_visible()).map(|_| unsafe { anchor() }); st.bubble.update(UiMsg::Hold { hold, anchor }) }
+        Action::Badge(on) => if on { preview::request(st, preview::Request::Badge { pin: true }) } else { send(UiMsg::UnpinBadge) },
+        Action::Hold(Some(hold)) if !st.app.engine.bubble_visible() => preview::request(st, preview::Request::Hold(hold)),
+        Action::Hold(hold) => { preview::cancel_hold(st); st.bubble.update(UiMsg::Hold { hold, anchor: None }) }
     } }
 }
 
@@ -456,6 +420,25 @@ fn translate(code: u16, flags: u64) -> Option<Key> {
         c => match mac_keycode_to_us(c, shift, caps) { Some(ch) => Key::Char(ch), None => Key::Nav },
     })
 }
+fn touch(st: &mut State) {
+    st.field_rx = None;
+    let now = Instant::now();
+    st.gate.answer(None, now);
+    st.gate.touch(now);
+}
+fn check_key(st: &mut State, pid: i64, first: bool) -> bool {
+    st.field_rx = None;
+    let Some((field, changed)) = st.keys.ask(pid) else {
+        st.gate.reset();
+        return false
+    };
+    st.gate.answer(Some(field), Instant::now());
+    // A boundary or an accept belongs to the previous element. A first
+    // letter may start afresh in the new one, without the previous context.
+    if field == Field::NotText || (changed && !first) || unsafe { IsSecureEventInputEnabled() } { return false }
+    if changed { let a = st.app.engine.reset(); run_actions(st, a); }
+    true
+}
 fn on_event(ty: CGEventType, e: &CGEvent) -> CallbackResult {
     if e.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA) == MAGIC { return CallbackResult::Keep }
     // back on first, whatever else is going on: a tap left off would see no key for the rest of the session
@@ -471,10 +454,13 @@ fn on_event(ty: CGEventType, e: &CGEvent) -> CallbackResult {
                 // on a thumb rates it, on the download chip it is what the tray's update item does right now
                 Some(hit) => {
                     if matches!(hit, bridge::Hit::Update) && matches!(ty, CGEventType::LeftMouseDown) { bridge::REQ_UPDATE_CLICK.store(true, Ordering::SeqCst) }
-                    else if let (CGEventType::LeftMouseDown, Some(k)) = (ty, hit.key()) { let o = st.app.engine.on_key(k); run_actions(st, o.actions); st.app.maybe_save(); }
+                    else if let (CGEventType::LeftMouseDown, Some(k)) = (ty, hit.key()) {
+                        seen_input(st);
+                        if !check_key(st, st.last_pid, false) { let a = st.app.engine.reset(); run_actions(st, a); return false }
+                        let o = st.app.engine.on_key(k); run_actions(st, o.actions); st.app.maybe_save(); }
                     true
                 }
-                None => { *LAST_CLICK.lock().unwrap() = Some((p.x, p.y)); st.gate.touch(Instant::now()); seen_input(st); arm_focus_look(st, false); arm_caret_follow(st); let a = st.app.engine.reset(); run_actions(st, a); false }
+                None => { *LAST_CLICK.lock().unwrap() = Some((p.x, p.y)); touch(st); seen_input(st); arm_focus_look(st, false); arm_caret_follow(st); let a = st.app.engine.reset(); run_actions(st, a); false }
             }
         }
         // Shift is a modifier: pressing or releasing it alone is a flags change, never a KeyDown/KeyUp. The bubble shows
@@ -489,36 +475,47 @@ fn on_event(ty: CGEventType, e: &CGEvent) -> CallbackResult {
             let key = if matches!(ty, CGEventType::KeyUp) {
                 // the only release that matters: Tab, while it is held over the bubble
                 if code != 0x30 || !st.app.engine.is_bubble_key(&Key::TabUp) { return false }
+                seen_input(st);
                 Key::TabUp
             } else { let Some(key) = translate(code, e.get_flags().bits()) else { return false }; key };
-            let pid = e.get_integer_value_field(EventField::EVENT_TARGET_UNIX_PROCESS_ID as CGEventField);
             if pid != st.last_pid { let (id, name) = app_of(pid); front_changed(st, pid, &id, &name); arm_focus_look(st, false); }
             // typeThai is off in this app: every key reaches it untouched, before any AX work
             if st.app.engine.app_off() { return false }
             // these may move focus inside the app: a closed gate re-checks, and so does the preview's policy (a look
             // armed by a key never pins the preview: the caret under it is not laid out yet, and Enter/⌘C are typing)
-            if matches!(key, Key::Tab | Key::TabBack | Key::Esc | Key::Nav | Key::PickRow(_) | Key::Boundary(Boundary::Enter)) { st.gate.touch(Instant::now()); arm_focus_look(st, true); }
-            // Thai input active / secure field: the engine is bypassed (keys already produce Thai, nothing to convert),
-            // except hotkeys and the bubble controls (Tab / Shift+Up/Down / Esc) while the bubble is up, and Space when it
-            // applies a live row (`is_bubble_key`).
-            // The active input source decides the direction: Thai active -> reverse detector (English typed on Kedmanee),
-            // or bypass entirely when the reverse model is off (--no-reverse). Keys always arrive as US-QWERTY chars.
+            if matches!(key, Key::Tab | Key::TabBack | Key::Esc | Key::Nav | Key::PickRow(_) | Key::Boundary(Boundary::Enter)) { touch(st); arm_focus_look(st, true); }
             let thai = bridge::INPUT_THAI.load(Ordering::SeqCst);
             st.app.engine.set_thai_active(thai);
-            if !matches!(key, Key::Hotkey(_)) && !st.app.engine.is_bubble_key(&key) {
-                let first = matches!(key, Key::Char(_)) && st.app.engine.buffer().is_empty();
-                if thai && st.app.engine.rev.is_none() { let a = st.app.engine.reset(); run_actions(st, a); return false }
-                // text fields only (games: WASD): the cached AX verdict. One look at each word start answers it and the
-                // secure check; while closed, only after a click / focus key (or off-thread, `field_refresh`).
-                let word_start = first || matches!(key, Key::Boundary(_) | Key::Tab);
-                field_collect(st); let now = Instant::now(); let mut secure = false;
-                if st.gate.must_ask(word_start, st.gate.open(false, || false)) { let (s, f) = unsafe { focus_check() }; secure = s; st.gate.answer(Some(f), now); }
-                else if st.gate.refresh_due(now, true) { field_refresh(st); }
-                if secure || !st.gate.open(false, || false) { let a = st.app.engine.reset(); run_actions(st, a); return false }
+            let control = matches!(key, Key::Hotkey(_)) || st.app.engine.is_bubble_key(&key);
+            let first = matches!(key, Key::Char(_)) && st.app.engine.buffer().is_empty() && !control;
+            let boundary = matches!(key, Key::Boundary(_) | Key::Tab);
+            let secure = unsafe { IsSecureEventInputEnabled() };
+            if !matches!(key, Key::Hotkey(Hotkey::TogglePause)) {
+                if secure || (!control && thai && st.app.engine.rev.is_none()) {
+                    let a = if secure { st.app.engine.on_focus(false) } else { st.app.engine.reset() }; run_actions(st, a); return false
+                }
+                field_collect(st);
+                let open = st.gate.open(false, || false);
+                // Tab over rows arms a chord. The release can commit it. Check
+                // the destination at commit time, including Space over a live row.
+                let ask = if control {
+                    !matches!(key, Key::Tab | Key::SelectPrev | Key::SelectNext | Key::Hotkey(Hotkey::Dismiss))
+                } else { st.gate.must_ask(first || boundary, open) };
+                if ask {
+                    if !check_key(st, pid, first) { let a = st.app.engine.on_focus(false); run_actions(st, a); return false }
+                    // Typing can beat a pending preview. Keep the idle policy
+                    // current without letting a late click reply re-pin it.
+                    if first {
+                        let _ = st.app.engine.set_field(true);
+                        let a = st.app.engine.on_keystroke(Instant::now()); run_actions(st, a);
+                        st.badge_due = None;
+                    }
+                } else if !control {
+                    if st.gate.refresh_due(Instant::now(), true) { field_refresh(st); }
+                    if !open { let a = st.app.engine.reset(); run_actions(st, a); return false }
+                }
             }
-            // "Auto-convert when sure" only where accessibility confirmed a text field (a password field never gets here:
-            // the secure check above bypasses the engine); an unknown element only gets the bubble
-            st.app.engine.auto_safe = st.gate.text() && !unsafe { IsSecureEventInputEnabled() };
+            st.app.engine.auto_safe = st.gate.text() && !secure;
             let was = st.app.engine.paused; let o = st.app.engine.on_key(key);
             if was != st.app.engine.paused { send(UiMsg::Paused(st.app.engine.paused)) }
             run_actions(st, o.actions); st.app.maybe_save();
@@ -553,13 +550,13 @@ fn key_targets_us(target_pid: i64) -> bool {
 /// Keys (or the workspace) moved to another app: its delete unit, a fresh gate, and nothing left on screen from the
 /// last one. The tray's app item follows, and turning typeThai off there takes anything on screen down.
 fn front_changed(st: &mut State, pid: i64, id: &str, name: &str) {
-    st.last_pid = pid; st.app.engine.delete_unit = DeleteUnit::of_app(id); st.gate.reset(); st.field_rx = None; st.watch_rx = None; arm_caret_follow(st);
+    st.last_pid = pid; st.app.engine.delete_unit = DeleteUnit::of_app(id); st.gate.reset(); st.field_rx = None; st.watch_rx = None; st.preview = None; arm_caret_follow(st);
     let mut a = if id.is_empty() { vec![] } else { st.app.set_front_app(id, if name.is_empty() { id } else { name }) };
     // the new app's caret is somewhere else, and the pill may be up over the old one
     a.extend(st.app.engine.reset()); run_actions(st, a);
 }
 /// A key or a click: the bubble's focus watch waits again, and a look it has in flight is stale.
-fn seen_input(st: &mut State) { st.watch.input(Instant::now()); st.watch_rx = None; }
+fn seen_input(st: &mut State) { st.watch.input(Instant::now()); st.watch_rx = None; st.preview = None; }
 /// The bubble is up and the user has been quiet (`field::Watch`): look at focus off the tap thread, and take the bubble
 /// down once focus is no longer in a text field (an unknown one keeps it, by the gate's rule).
 fn watch_bubble(st: &mut State, now: Instant) {
@@ -571,8 +568,8 @@ fn watch_bubble(st: &mut State, now: Instant) {
         }
     }
     if st.watch.due(now, st.app.engine.bubble_visible()) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        if st.ax.send(tx).is_ok() { st.watch_rx = Some(rx) } else { st.watch.answered(now) }
+        st.watch_rx = background_field(st);
+        if st.watch_rx.is_none() { st.watch.answered(now) }
     }
 }
 fn typing_in_our_window(st: &mut State, target_pid: i64) -> bool {
@@ -604,34 +601,7 @@ fn focus_look(st: &mut State, key: bool) {
         if pid as i64 == std::process::id() as i64 { let a = st.app.engine.on_focus(false); run_actions(st, a); return }
         if pid as i64 != st.last_pid { front_changed(st, pid as i64, &bundle, &name); }
     }
-    let (secure, f) = unsafe { focus_check() };
-    let text = !secure && field::Gate::told(f).open(false, || false);
-    let acts = if key { st.app.engine.set_field(text) } else { st.app.engine.on_focus(text) };
-    run_actions(st, acts);
-}
-/// The input source changed: the badge at the caret, unless it is off, typeThai is paused, the Settings window is in
-/// front, or focus is a password field or no text field (a fresh look, by the gate's rule). `pin`: focus just landed in
-/// a text field, so it stays until typing or focus leaving; else it goes after a moment.
-fn offer_badge(st: &mut State, pin: bool) -> bool {
-    if st.app.engine.app_off() { return false }
-    let lang = source_lang();
-    let ours = key_targets_us(0);
-    let (on, bubble) = (st.app.engine.opts.input_badge && !st.app.engine.paused && !ours, st.app.engine.bubble_visible());
-    let blocked = || { let (secure, f) = unsafe { focus_check() }; secure || !field::Gate::told(f).open(false, || false) };
-    let at = if pin { crate::badge::anchor_for(on, bubble, blocked, badge_anchor) } else { crate::badge::anchor_for(on, bubble, blocked, || unsafe { anchor() }) };
-    match at { Some(anchor) => { send(UiMsg::Badge { lang, anchor, pin }); true } None => false }
-}
-/// The last caret / field the preview was placed from (the mouse is part of an `Anchor` but moves constantly, so it is
-/// left out of the comparison).
-static LAST_BADGE: std::sync::Mutex<Option<(Option<Rect>, Option<Rect>)>> = std::sync::Mutex::new(None);
-/// The caret the preview sits on. The line is logged whenever it moves, so a pill that reads as misplaced can be
-/// checked against what Accessibility reported (`--probe-caret` shows the same on screen for a moment).
-fn badge_anchor() -> Anchor {
-    let (a, info) = caret_anchor();
-    let mut last = LAST_BADGE.lock().unwrap();
-    let seen = (a.caret, a.field);
-    if *last != Some(seen) { *last = Some(seen); eprintln!("typethai: preview anchor {info}") }
-    a
+    preview::request(st, preview::Request::Look { key });
 }
 fn service_settings(st: &mut State) {
     let cmds = bridge::take_settings();
@@ -662,13 +632,14 @@ extern "C" fn timer_cb(_t: CFRunLoopTimerRef, _i: *mut c_void) {
             }
         }
         if let Some((_, key)) = st.badge_due.filter(|(t, _)| now >= *t) { st.badge_due = None; focus_look(st, key); }
+        preview::poll(st);
         watch_bubble(st, now);
-        if bridge::REQ_BADGE.lock().unwrap().take().is_some() { offer_badge(st, false); }
+        if bridge::REQ_BADGE.lock().unwrap().take().is_some() { preview::request(st, preview::Request::Badge { pin: false }); }
         // the caret under a bubble or preview that is up follows the app's own: the first read after a key is often
         // still the pre-keystroke one, and an app that scrolls (a terminal) moves it while the pill shows
         st.bubble.poll();
         if st.follow.take(now, st.app.engine.bubble_visible() || st.app.engine.badge_shown()) {
-            if st.app.engine.bubble_visible() { st.bubble.refresh() } else { send(UiMsg::MoveBadge(badge_anchor())) }
+            if st.app.engine.bubble_visible() { st.bubble.refresh() } else { preview::request(st, preview::Request::Move) }
         }
         if bridge::take(&bridge::REQ_QUIT) { st.app.save_and_wait(); send(UiMsg::Stopped); CFRunLoop::get_current().stop(); }
     });
@@ -717,7 +688,7 @@ fn repair_permission_once(state: &std::path::Path, id: &str, version: &str) {
 
 fn capture_thread(app: App, tx: Sender<UiMsg>) {
     TX.with(|t| *t.borrow_mut() = Some(tx.clone()));
-    ST.with(|s| *s.borrow_mut() = Some(State { app, worker: rewrite::Worker::spawn(|| MacHost), last_pid: -1, tap_port: std::ptr::null(), tap: None, tap_try: None, follow: follow::Follow::default(), bubble: bubble::Bubble::start(), last_src: "", gate: field::Gate::default(), ax: ax_worker(), field_rx: None, watch: field::Watch::default(), watch_rx: None, badge_due: Some((std::time::Instant::now(), false)) }));
+    ST.with(|s| *s.borrow_mut() = Some(State { app, worker: rewrite::Worker::spawn(|| MacHost), last_pid: -1, tap_port: std::ptr::null(), tap: None, tap_try: None, follow: follow::Follow::default(), bubble: bubble::Bubble::start(), keys: focus::Keys::start(), preview: None, gate: field::Gate::default(), ax: ax_worker(), field_rx: None, watch: field::Watch::default(), watch_rx: None, badge_due: Some((std::time::Instant::now(), false)) }));
     let armed = with(|st| arm_tap(st)).unwrap_or(false);
     if !armed {
         eprintln!("typeThai: no event tap yet; running without it and trying again once Accessibility is granted");
@@ -772,34 +743,4 @@ pub fn run(app: App) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new().name("typethai-capture".into()).spawn(move || capture_thread(app, tx)).expect("capture thread");
     crate::ui::run(rx); // gpui owns the main thread / NSApplication run loop
-}
-
-#[cfg(test)]
-mod focus_tests {
-    use super::*;
-    use core_foundation::array::CFArray;
-
-    #[test]
-    fn secure_text_and_range_are_read_from_one_batch() {
-        let range = CFRange { location: 3, length: 0 };
-        let value = unsafe { CFType::wrap_under_create_rule(AXValueCreate(kAXValueCFRangeType, &range as *const _ as _)) };
-        let batch = CFArray::from_CFTypes(&[CFString::new("AXTextField").into_CFType(), CFString::new("AXSecureTextField").into_CFType(), value]);
-        assert_eq!(read_focus(Some(&batch), |_| panic!("unexpected extra read")), ("AXTextField".into(), true, true));
-    }
-
-    #[test]
-    fn missing_attributes_retry_the_secure_check_and_errors_are_not_ranges() {
-        let error = -25205i32; // kAXErrorAttributeUnsupported
-        let value = unsafe { CFType::wrap_under_create_rule(AXValueCreate(5, &error as *const _ as _)) };
-        let batch = CFArray::from_CFTypes(&[CFString::new("AXTextField").into_CFType(), value.clone(), value]);
-        for values in [Some(&batch), None] {
-            let verdict = read_focus(values, |name| match name {
-                "AXRole" => Some(CFString::new("AXTextField").into_CFType()),
-                "AXSubrole" => Some(CFString::new("AXSecureTextField").into_CFType()),
-                "AXSelectedTextRange" => None,
-                _ => unreachable!(),
-            });
-            assert_eq!(verdict, ("AXTextField".into(), true, false));
-        }
-    }
 }
