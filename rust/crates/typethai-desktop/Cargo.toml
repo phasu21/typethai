@@ -46,6 +46,9 @@ windows = { version = "0.62", features = [
 windows-collections = "0.3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Coalesced wake for the GPUI loop. Both are already used by GPUI.
+async-channel = "2"
+futures-lite = "2"
 core-graphics = "0.25"
 core-foundation = "0.10"
 objc2 = "0.6"

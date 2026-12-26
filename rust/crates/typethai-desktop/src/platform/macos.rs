@@ -336,7 +336,12 @@ static LAST_CLICK: std::sync::Mutex<Option<(f64, f64)>> = std::sync::Mutex::new(
 fn mouse_location() -> Option<(f64, f64)> {
     let s = CGEventSource::new(CGEventSourceStateID::CombinedSessionState).ok()?; let e = CGEvent::new(s).ok()?; let p = e.location(); Some((p.x, p.y))
 }
-fn send(m: UiMsg) { TX.with(|t| if let Some(t) = t.borrow().as_ref() { let _ = t.send(m); }) }
+fn send(m: UiMsg) {
+    TX.with(|t| if let Some(t) = t.borrow().as_ref() {
+        let wake = matches!(m, UiMsg::Show { .. } | UiMsg::Hide);
+        if t.send(m).is_ok() && wake { crate::ui::wake_rail(); }
+    })
+}
 /// Schedule the caret re-reads. The event tap runs before the focused app lays out the new glyph, so the first AX
 /// rect is still the previous caret; later samples land on it.
 fn arm_caret_follow(st: &mut State) { st.follow.arm(std::time::Instant::now()) }
@@ -487,11 +492,9 @@ fn on_event(ty: CGEventType, e: &CGEvent) -> CallbackResult {
             if matches!(key, Key::Tab | Key::TabBack | Key::Esc | Key::Nav | Key::PickRow(_) | Key::Boundary(Boundary::Enter)) { touch(st); arm_focus_look(st, true); }
             let thai = bridge::INPUT_THAI.load(Ordering::SeqCst);
             st.app.engine.set_thai_active(thai);
-            if st.app.engine.needs_presented_rows(&key) && !st.bubble.presented() {
-                // The app gets the actual key. In particular, don't arm Tab
-                // over a queued Show and apply it on an unrelated release.
-                let a = st.app.engine.reset(); run_actions(st, a); return false
-            }
+            // A frame arriving during the focus check was still unseen when
+            // this key arrived. Only the capture loop can replace the offer.
+            let presented = st.bubble.presented();
             let control = matches!(key, Key::Hotkey(_)) || st.app.engine.is_bubble_key(&key) || st.app.engine.rolls_tab(&key);
             let first = matches!(key, Key::Char(_)) && st.app.engine.buffer().is_empty() && !control;
             let boundary = matches!(key, Key::Boundary(_) | Key::Tab);
@@ -522,7 +525,7 @@ fn on_event(ty: CGEventType, e: &CGEvent) -> CallbackResult {
                 }
             }
             st.app.engine.auto_safe = st.gate.text() && !secure;
-            let was = st.app.engine.paused; let o = st.app.engine.on_key(key);
+            let was = st.app.engine.paused; let o = st.app.engine.on_mac_key(key, presented);
             if was != st.app.engine.paused { send(UiMsg::Paused(st.app.engine.paused)) }
             run_actions(st, o.actions); st.app.maybe_save();
             // caret moves with every keystroke: follow it while the bubble is up (after the app handled the key)

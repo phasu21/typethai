@@ -610,6 +610,16 @@ fn setup(cx: &mut App) {
     Theme::sync_system_appearance(None, cx);
 }
 
+// The capture thread publishes to the existing FIFO first. One outstanding
+// wake covers every change until the UI drains it, including a Show racing
+// the end of a drain. The timer still services tray and settings work.
+#[cfg(target_os = "macos")]
+static RAIL_WAKE: std::sync::LazyLock<(async_channel::Sender<()>, async_channel::Receiver<()>)> =
+    std::sync::LazyLock::new(|| async_channel::bounded(1));
+
+#[cfg(target_os = "macos")]
+pub(crate) fn wake_rail() { let _ = RAIL_WAKE.0.try_send(()); }
+
 /// Run the UI until the capture thread reports `Stopped` (or Quit is chosen and it doesn't answer within 2 s).
 pub fn run(rx: Receiver<UiMsg>) {
     app().run(move |cx| {
@@ -705,7 +715,11 @@ pub fn run(rx: Receiver<UiMsg>) {
                     if stop || quit_at.is_some_and(|t| Instant::now() > t) { cx.quit(); }
                 });
                 if stop { break }
-                cx.background_executor().timer(Duration::from_millis(20)).await;
+                let tick = cx.background_executor().timer(Duration::from_millis(20));
+                #[cfg(target_os = "macos")]
+                futures_lite::future::or(tick, async { let _ = RAIL_WAKE.1.recv().await; }).await;
+                #[cfg(windows)]
+                tick.await;
             }
         }).detach();
     });

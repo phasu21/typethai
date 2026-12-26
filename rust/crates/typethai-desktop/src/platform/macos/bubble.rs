@@ -250,8 +250,6 @@ mod tests {
         let mut e = crate::engine::bare_engine_for_test();
         e.opts.complete = CompleteMode::Pause;
         e.en_comp = Some(typethai_core::completer::Completer::new([("help".into(), 30.)]));
-        let hidden = |e: &crate::engine::Engine, b: &Bubble| e.needs_presented_rows(&Key::Tab) && !b.presented();
-        assert!(!hidden(&e, &b));
         e.on_key(Key::Char('h'));
         let due = e.pause_deadline().unwrap();
         b.prepare();
@@ -264,18 +262,19 @@ mod tests {
             }
         };
         show(&mut b, e.on_idle(due));
-        assert!(hidden(&e, &b), "waiting for AX");
+        assert!(!b.presented(), "waiting for AX");
         reads.try_recv().unwrap().send(at(10.)).unwrap();
         b.poll();
         let UiMsg::Show { ready: first, .. } = ui.try_recv().unwrap() else { panic!() };
-        assert!(hidden(&e, &b), "queued, not drawn");
+        assert!(!b.presented(), "queued, not drawn");
         show(&mut b, e.on_key(Key::Char('e')).actions);
         first.store(true, Ordering::Release);
-        assert!(hidden(&e, &b), "the old frame arrived late");
+        assert!(!b.presented(), "the old frame arrived late");
         let UiMsg::Show { ready, .. } = ui.try_recv().unwrap() else { panic!() };
+        assert!(e.on_mac_key(Key::Tab, b.presented()).swallow);
         ready.store(true, Ordering::Release);
-        assert!(!hidden(&e, &b));
-        assert!(e.on_key(Key::Tab).swallow);
+        assert!(b.presented());
+        assert!(e.on_mac_key(Key::Tab, b.presented()).swallow);
         assert!(e.rolls_tab(&Key::Char('s')));
         assert!(e.on_focus(false).contains(&Action::HideBubble));
         b.update(UiMsg::Hide);
